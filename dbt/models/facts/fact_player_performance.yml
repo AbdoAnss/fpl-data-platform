@@ -1,0 +1,51 @@
+version: 2
+
+models:
+  - name: fact_player_performance
+    description: >-
+      One row per season, FPL player, and fixture. Includes zero-minute
+      fixtures when FPL reports them for the player.
+    columns:
+      - name: player_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_player')
+                field: player_key
+      - name: fixture_id
+        data_tests: [not_null]
+      - name: fixture_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_fixture')
+                field: fixture_key
+      - name: team_id
+        description: FPL ID of the club that the player represented in this fixture.
+        data_tests: [not_null]
+      - name: team_key
+        description: Dimension key of the club the player represented.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_team')
+                field: team_key
+      - name: opponent_team_key
+        description: Dimension key of the opposing club.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_team')
+                field: team_key
+      - name: gameweek_key
+        description: The gameweek reported for this performance.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_gameweek')
+                field: gameweek_key

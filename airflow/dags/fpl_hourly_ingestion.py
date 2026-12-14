@@ -8,7 +8,7 @@ from airflow.exceptions import AirflowNotFoundException
 from airflow.sdk import DAG, Connection, CronTriggerTimetable, get_current_context, task
 from airflow.sdk.exceptions import AirflowSkipException
 
-from databricks_handoff import publish_bootstrap
+from databricks_handoff import publish_bootstrap, publish_fixtures
 
 
 @task(execution_timeout=timedelta(minutes=3))
@@ -34,20 +34,32 @@ def ingest(endpoint: str) -> dict[str, str]:
     return {"season": season, "slot": slot}
 
 
-@task(execution_timeout=timedelta(minutes=15))
-def publish_players(capture: dict[str, str]) -> int:
+def databricks_connection() -> Connection:
     try:
-        connection = Connection.get("fpl_databricks")
+        return Connection.get("fpl_databricks")
     except AirflowNotFoundException as exc:
         raise AirflowSkipException("Configure fpl_databricks to enable cloud Silver.") from exc
 
+
+@task(execution_timeout=timedelta(minutes=15))
+def publish_players(capture: dict[str, str]) -> int:
+    connection = databricks_connection()
     dag_run = get_current_context()["dag_run"]
     return publish_bootstrap(capture, dag_run.run_id, connection)
 
 
+@task(execution_timeout=timedelta(minutes=15))
+def publish_fixture_states(capture: dict[str, str]) -> int:
+    connection = databricks_connection()
+    if not connection.extra_dejson.get("fixture_job_id"):
+        raise AirflowSkipException("Set fixture_job_id in the fpl_databricks connection.")
+    dag_run = get_current_context()["dag_run"]
+    return publish_fixtures(capture, dag_run.run_id, connection)
+
+
 with DAG(
     dag_id="fpl_hourly_ingestion",
-    description="Capture FPL snapshots and publish player Silver to Databricks",
+    description="Capture FPL snapshots and publish player and fixture Silver to Databricks",
     schedule=CronTriggerTimetable("0 * * * *", timezone="UTC"),
     start_date=datetime(2026, 8, 1, tzinfo=UTC),
     catchup=False,
@@ -56,5 +68,6 @@ with DAG(
     tags=["fpl", "bronze"],
 ) as dag:
     bootstrap = ingest.override(task_id="ingest_bootstrap")("bootstrap")
-    ingest.override(task_id="ingest_fixtures")("fixtures")
+    fixtures = ingest.override(task_id="ingest_fixtures")("fixtures")
     publish_players(bootstrap)
+    publish_fixture_states(fixtures)

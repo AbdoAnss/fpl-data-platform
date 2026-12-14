@@ -1,0 +1,16 @@
+version: 2
+
+models:
+  - name: dim_gameweek
+    description: One FPL gameweek per season with its latest deadline and completion status.
+    columns:
+      - name: gameweek_key
+        data_tests: [unique, not_null]
+      - name: season
+        data_tests: [not_null]
+      - name: gameweek_id
+        data_tests: [not_null]
+      - name: deadline_at
+        data_tests: [not_null]
+      - name: is_finished
+        data_tests: [not_null]

@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from airflow.sdk.exceptions import AirflowFailException
 
-from databricks_handoff import publish_bootstrap, publish_player_histories, upload_once
+from databricks_handoff import publish_bootstrap, publish_fixtures, publish_player_histories, upload_once
 
 
 class TestDatabricksHandoff(unittest.TestCase):
@@ -59,6 +59,35 @@ class TestDatabricksHandoff(unittest.TestCase):
         upload_once(client, "https://workspace.example", "/Volumes/catalog/schema/bronze/hourly", b"original")
         with self.assertRaisesRegex(AirflowFailException, "different bytes"):
             upload_once(client, "https://workspace.example", "/Volumes/catalog/schema/bronze/hourly", b"changed")
+
+    @patch.dict("os.environ", {"FPL_S3_BUCKET": "fpl-data"})
+    @patch("databricks_handoff.submit_batch", return_value=73)
+    @patch("databricks_handoff.read_object")
+    @patch("databricks_handoff.bronze_client")
+    def test_fixture_handoff_uses_the_capture_slot_and_fixture_job(self, s3, read, submit):
+        raw = b'[{"id":42}]'
+        read.return_value = raw, {
+            "source": "fpl",
+            "endpoint": "fixtures",
+            "status": "success",
+            "season": "2026-27",
+            "slot": "2026-12-14T15:00:00Z",
+            "extracted-at": "2026-12-14T15:00:04Z",
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "run-id": "test",
+        }
+        connection = SimpleNamespace(extra_dejson={"fixture_job_id": 42})
+        capture = {"season": "2026-27", "slot": "2026-12-14T15:00:00Z"}
+        self.assertEqual(publish_fixtures(capture, "test", connection), 73)
+
+        key = "bronze/fixtures/season=2026-27/date=2026-12-14/15-00-00.json"
+        read.assert_called_once_with(s3.return_value, "fpl-data", key)
+        _, job, batch, path, payload, submit_key = submit.call_args.args
+        self.assertEqual(job, 42)
+        self.assertEqual(batch, "2026-27/2026-12-14/15-00-00")
+        self.assertEqual(path, f"fixtures/{batch}/fixtures.jsonl")
+        self.assertEqual(json.loads(payload)["bronze_key"], key)
+        self.assertEqual(submit_key, f"test:{key}")
 
     @patch.dict("os.environ", {"FPL_S3_BUCKET": "fpl-data"})
     @patch("databricks_handoff.submit_batch", return_value=73)

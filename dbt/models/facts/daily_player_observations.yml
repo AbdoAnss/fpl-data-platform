@@ -1,0 +1,21 @@
+version: 2
+
+models:
+  - name: fact_player_price
+    description: A player's last observed price in millions of pounds for each captured UTC date.
+    columns:
+      - name: player_key
+        data_tests: [not_null]
+      - name: date_key
+        data_tests: [not_null]
+      - name: price
+        data_tests: [not_null]
+  - name: fact_player_ownership
+    description: A player's last observed ownership percentage for each captured UTC date.
+    columns:
+      - name: player_key
+        data_tests: [not_null]
+      - name: date_key
+        data_tests: [not_null]
+      - name: ownership_pct
+        data_tests: [not_null]

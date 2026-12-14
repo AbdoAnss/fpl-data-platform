@@ -28,6 +28,30 @@ resources:
       volume_type: MANAGED
 
   jobs:
+    fixture_snapshots:
+      name: fpl-fixture-snapshots
+      max_concurrent_runs: 1
+      timeout_seconds: 600
+      parameters:
+        - name: batch
+          default: 2026-27/2026-12-14/15-00-00
+      tasks:
+        - task_key: publish
+          environment_key: spark
+          spark_python_task:
+            python_file: ./databricks/jobs/fixtures.py
+            parameters:
+              - --input-dir
+              - /Volumes/${var.catalog}/${var.schema}/${resources.volumes.bronze_lab.name}/fixtures/{{job.parameters.batch}}
+              - --table
+              - ${var.catalog}.${var.schema}.silver_fixtures
+              - --code-root
+              - ${workspace.file_path}
+      environments:
+        - environment_key: spark
+          spec:
+            environment_version: "4"
+
     player_performance_parity:
       name: fpl-player-performance-parity
       max_concurrent_runs: 1
@@ -75,6 +99,10 @@ resources:
               - /Volumes/${var.catalog}/${var.schema}/${resources.volumes.bronze_lab.name}/{{job.parameters.batch}}
               - --table
               - ${var.catalog}.${var.schema}.silver_player_snapshots
+              - --team-table
+              - ${var.catalog}.${var.schema}.silver_teams
+              - --gameweek-table
+              - ${var.catalog}.${var.schema}.silver_gameweeks
               - --code-root
               - ${workspace.file_path}
               - --verify-reference

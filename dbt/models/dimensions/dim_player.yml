@@ -1,0 +1,15 @@
+version: 2
+
+models:
+  - name: dim_player
+    description: One player per season, with the name from the latest observed roster.
+    columns:
+      - name: player_key
+        description: Stable 64-bit hash of the season and FPL player ID.
+        data_tests: [unique, not_null]
+      - name: season
+        data_tests: [not_null]
+      - name: player_id
+        data_tests: [not_null]
+      - name: player_name
+        data_tests: [not_null]

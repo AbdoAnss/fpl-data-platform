@@ -6,20 +6,26 @@ from datetime import UTC, datetime, timedelta
 
 from airflow.exceptions import AirflowNotFoundException
 from airflow.sdk import DAG, Connection, CronTriggerTimetable, get_current_context, task
-from airflow.sdk.exceptions import AirflowSkipException
+from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
 
 from databricks_handoff import publish_player_histories
-from infrastructure.ingest_player_histories import capture_player_histories
+from infrastructure.bronze import bronze_client
+from infrastructure.ingest_player_histories import capture_selected_histories, plan_player_histories
+from player_history_coverage import save_coverage
 
-PLAYER_LIMIT = 20
+PLAYER_LIMIT = 50
+
+
+def collection_slot(dag_run) -> str:
+    run_time = dag_run.run_after.astimezone(UTC).replace(microsecond=0)
+    slot = (dag_run.conf or {}).get("slot", run_time.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    return datetime.strptime(slot, "%Y-%m-%dT%H:%M:%SZ").strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @task(execution_timeout=timedelta(minutes=3))
 def capture_roster() -> dict[str, str]:
     dag_run = get_current_context()["dag_run"]
-    run_time = dag_run.run_after.astimezone(UTC).replace(microsecond=0)
-    slot = (dag_run.conf or {}).get("slot", run_time.strftime("%Y-%m-%dT%H:%M:%SZ"))
-    slot = datetime.strptime(slot, "%Y-%m-%dT%H:%M:%SZ").strftime("%Y-%m-%dT%H:%M:%SZ")
+    slot = collection_slot(dag_run)
     season = os.environ["FPL_SEASON"]
     subprocess.run([
         "fpl-ingest", "bootstrap", "--season", season, "--slot", slot,
@@ -28,14 +34,16 @@ def capture_roster() -> dict[str, str]:
     return {"season": season, "slot": slot}
 
 
+@task(execution_timeout=timedelta(minutes=3))
+def plan_histories(roster: dict[str, str]) -> dict:
+    return plan_player_histories(roster["season"], datetime.fromisoformat(roster["slot"]), PLAYER_LIMIT)
+
+
 @task(execution_timeout=timedelta(minutes=15))
-def capture_histories(roster: dict[str, str]) -> dict:
+def capture_histories(plan: dict) -> dict:
     dag_run = get_current_context()["dag_run"]
-    player_ids = capture_player_histories(
-        roster["season"], datetime.fromisoformat(roster["slot"]), PLAYER_LIMIT,
-        executable="fpl-ingest", run_id=dag_run.run_id,
-    )
-    return {**roster, "player_ids": player_ids}
+    capture_selected_histories(plan, executable="fpl-ingest", run_id=dag_run.run_id)
+    return plan
 
 
 @task(execution_timeout=timedelta(minutes=15))
@@ -50,6 +58,33 @@ def publish_performances(capture: dict) -> int:
     return publish_player_histories(capture, dag_run.run_id, connection)
 
 
+@task(trigger_rule="all_done", execution_timeout=timedelta(minutes=5))
+def record_coverage() -> str:
+    context = get_current_context()
+    task_instance = context["ti"]
+    dag_run = context["dag_run"]
+    states = task_instance.get_task_states(
+        dag_id=dag_run.dag_id, run_ids=[dag_run.run_id],
+        task_ids=["capture_roster", "plan_histories", "capture_histories", "publish_performances"],
+    )[dag_run.run_id]
+    plan = task_instance.xcom_pull(task_ids="plan_histories") or task_instance.xcom_pull(task_ids="capture_roster")
+    if plan is None:
+        plan = {"season": os.environ["FPL_SEASON"]}
+        try:
+            plan["slot"] = collection_slot(dag_run)
+        except (TypeError, ValueError):
+            # A manual run can fail because the requested slot cannot be parsed.
+            pass
+    report = save_coverage(
+        bronze_client(), os.environ["FPL_S3_BUCKET"], dag_run.run_id, dag_run.run_after,
+        plan, PLAYER_LIMIT, states, task_instance.xcom_pull(task_ids="publish_performances"),
+    )
+    if report["status"] == "failed":
+        # An all-done leaf must not turn an upstream failure into DAG success.
+        raise AirflowFailException(f"Incomplete player history run. See {report['report_key']}.")
+    return report["report_key"]
+
+
 with DAG(
     dag_id="fpl_daily_player_performances",
     description="Capture player histories and publish fixture-grain Silver to Databricks",
@@ -61,5 +96,7 @@ with DAG(
     tags=["fpl", "silver"],
 ) as dag:
     roster = capture_roster()
-    histories = capture_histories(roster)
-    publish_performances(histories)
+    plan = plan_histories(roster)
+    histories = capture_histories(plan)
+    published = publish_performances(histories)
+    published >> record_coverage()

@@ -1,0 +1,17 @@
+version: 2
+
+models:
+  - name: dim_fixture
+    description: One fixture per season with its latest schedule, participants, and status.
+    columns:
+      - name: fixture_key
+        description: Stable 64-bit hash of the season and FPL fixture ID.
+        data_tests: [unique, not_null]
+      - name: season
+        data_tests: [not_null]
+      - name: fixture_id
+        data_tests: [not_null]
+      - name: home_team_id
+        data_tests: [not_null]
+      - name: away_team_id
+        data_tests: [not_null]

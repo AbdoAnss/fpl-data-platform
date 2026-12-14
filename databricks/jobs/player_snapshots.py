@@ -1,4 +1,4 @@
-"""Publish player snapshots, with an optional local Silver comparison."""
+"""Publish player observations, teams, and gameweeks from a Bronze bootstrap batch."""
 
 import argparse
 import re
@@ -43,17 +43,37 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", required=True, help="Volume directory containing the two exports")
     parser.add_argument("--table", required=True, help="Unity Catalog name as catalog.schema.table")
+    parser.add_argument("--team-table", help="Unity Catalog table for the latest team roster")
+    parser.add_argument("--gameweek-table", help="Unity Catalog table for the latest gameweek calendar")
     parser.add_argument("--code-root", required=True, help="Workspace directory containing the shared Spark code")
     parser.add_argument("--verify-reference", choices=("true", "false"), default="true")
     args = parser.parse_args()
 
     # Serverless script tasks execute in a kernel without a __file__ global.
     sys.path.insert(0, args.code_root)
+    from spark.bootstrap_reference_table import publish_bootstrap_rows
+    from spark.bronze_snapshots import STAGED_SNAPSHOT_SCHEMA
+    from spark.gameweek_table import latest_gameweeks
+    from spark.team_table import latest_teams
+
     spark = SparkSession.builder.getOrCreate()
     verify_reference = args.verify_reference == "true"
-    row_count = run(spark, args.input_dir.rstrip("/"), args.table, verify_reference)
+    input_dir = args.input_dir.rstrip("/")
+    row_count = run(spark, input_dir, args.table, verify_reference)
     comparison = "local Silver" if verify_reference else "the transformed Bronze batch"
     print(f"Verified {row_count} player snapshots in {args.table} against {comparison}.")
+    if args.team_table or args.gameweek_table:
+        snapshots = spark.read.schema(STAGED_SNAPSHOT_SCHEMA).option("mode", "FAILFAST").json(
+            f"{input_dir}/bootstrap.jsonl"
+        )
+        if args.team_table:
+            team_count = publish_bootstrap_rows(spark, latest_teams(snapshots), args.team_table, "team_id")
+            print(f"Verified {team_count} published team keys in {args.team_table}.")
+        if args.gameweek_table:
+            gameweek_count = publish_bootstrap_rows(
+                spark, latest_gameweeks(snapshots), args.gameweek_table, "gameweek_id",
+            )
+            print(f"Verified {gameweek_count} published gameweek keys in {args.gameweek_table}.")
 
 
 if __name__ == "__main__":

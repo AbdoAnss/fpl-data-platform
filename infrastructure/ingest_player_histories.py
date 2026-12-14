@@ -31,31 +31,33 @@ def select_player_ids(raw: bytes, limit: int) -> list[int]:
     return sorted(player_ids)[:limit]
 
 
-def capture_player_histories(
-    season: str, slot: datetime, limit: int, *, executable: str, run_id: str | None = None
-) -> list[int]:
-    slot_text = slot.strftime("%Y-%m-%dT%H:%M:%SZ")
+def plan_player_histories(season: str, slot: datetime, limit: int) -> dict:
     key = f"bronze/bootstrap-static/season={season}/date={slot:%Y-%m-%d}/{slot:%H-%M-%S}.json"
     try:
         raw, _ = read_object(bronze_client(), os.environ["FPL_S3_BUCKET"], key)
         player_ids = select_player_ids(raw, limit)
     except (ClientError, ValueError) as error:
         raise RuntimeError(f"Could not select players from {key}: {error}") from error
-    print(json.dumps({
-        "event": "player_history_batch_started",
+    return {
+        "season": season,
+        "slot": slot.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "bootstrap_key": key,
         "player_ids": player_ids,
-    }), flush=True)
+    }
 
-    for index, player_id in enumerate(player_ids):
+
+def capture_selected_histories(plan: dict, *, executable: str, run_id: str | None = None) -> None:
+    print(json.dumps({"event": "player_history_batch_started", **plan}), flush=True)
+
+    for index, player_id in enumerate(plan["player_ids"]):
         if index:
             # Each Go process has its own rate limiter. Space out the calls in this batch.
             time.sleep(1)
         command = [
             executable, "player-history",
             "--id", str(player_id),
-            "--season", season,
-            "--slot", slot_text,
+            "--season", plan["season"],
+            "--slot", plan["slot"],
         ]
         if run_id is not None:
             command.extend(["--run-id", run_id])
@@ -68,10 +70,9 @@ def capture_player_histories(
 
     print(json.dumps({
         "event": "player_history_batch_completed",
-        "requested": limit,
-        "completed": len(player_ids),
+        "requested": len(plan["player_ids"]),
+        "completed": len(plan["player_ids"]),
     }), flush=True)
-    return player_ids
 
 
 def main() -> None:
@@ -89,7 +90,8 @@ def main() -> None:
     except ValueError:
         parser.error("--slot must use YYYY-MM-DDTHH:MM:SSZ")
     try:
-        capture_player_histories(args.season, slot, args.limit, executable="bin/fpl-ingest")
+        plan = plan_player_histories(args.season, slot, args.limit)
+        capture_selected_histories(plan, executable="bin/fpl-ingest")
     except RuntimeError as error:
         raise SystemExit(str(error)) from error
 

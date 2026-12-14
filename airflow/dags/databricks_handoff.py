@@ -1,4 +1,4 @@
-"""Hand committed Bronze objects to the Databricks player jobs."""
+"""Hand committed Bronze objects to Databricks jobs."""
 
 import hashlib
 import json
@@ -17,21 +17,36 @@ from spark.bronze_snapshots import snapshot_prefix, staging_record
 log = logging.getLogger(__name__)
 
 
-def publish_bootstrap(capture: dict[str, str], airflow_run_id: str, connection) -> int:
+def read_slot_snapshot(capture: dict[str, str], endpoint: str) -> tuple[datetime, str, bytes]:
     season = capture["season"]
     slot = datetime.fromisoformat(capture["slot"]).astimezone(UTC)
-    prefix = snapshot_prefix("bootstrap-static", season, slot.date())
+    prefix = snapshot_prefix(endpoint, season, slot.date())
     key = prefix + slot.strftime("%H-%M-%S.json")
 
     raw, metadata = read_object(bronze_client(), os.environ["FPL_S3_BUCKET"], key)
-    record = staging_record(key, raw, metadata, "bootstrap-static", prefix)
+    record = staging_record(key, raw, metadata, endpoint, prefix)
     payload = (json.dumps(record) + "\n").encode("utf-8")
+    return slot, key, payload
 
+
+def publish_bootstrap(capture: dict[str, str], airflow_run_id: str, connection) -> int:
+    slot, key, payload = read_slot_snapshot(capture, "bootstrap-static")
+    season = capture["season"]
     extra = connection.extra_dejson
     batch = f"hourly/{season}/{slot:%Y-%m-%d}/{slot:%H-%M-%S}"
     return submit_batch(
         connection, int(extra["job_id"]), batch, f"{batch}/bootstrap.jsonl", payload,
-        f"{airflow_run_id}:{key}",
+        f"{airflow_run_id}:{key}", job_parameters={"verify_reference": "false"},
+    )
+
+
+def publish_fixtures(capture: dict[str, str], airflow_run_id: str, connection) -> int:
+    slot, key, payload = read_slot_snapshot(capture, "fixtures")
+    season = capture["season"]
+    batch = f"{season}/{slot:%Y-%m-%d}/{slot:%H-%M-%S}"
+    return submit_batch(
+        connection, int(connection.extra_dejson["fixture_job_id"]), batch,
+        f"fixtures/{batch}/fixtures.jsonl", payload, f"{airflow_run_id}:{key}",
     )
 
 
@@ -44,13 +59,8 @@ def publish_player_histories(capture: dict, airflow_run_id: str, connection) -> 
     records = []
     with_fixtures = 0
     for player_id in capture["player_ids"]:
-        key = f"{prefix}id={player_id}/{slot:%H-%M-%S}.json"
-        raw, metadata = read_object(s3, bucket, key)
-        record = staging_record(key, raw, metadata, "player-history", prefix)
-        document = json.loads(raw)
-        history = document.get("history") if isinstance(document, dict) else None
-        if not isinstance(history, list):
-            raise AirflowFailException(f"Missing history array in {key}")
+        key = player_history_key(prefix, slot, player_id)
+        record, history = read_player_history(s3, bucket, key, prefix)
         with_fixtures += bool(history)
         records.append(json.dumps(record) + "\n")
 
@@ -62,12 +72,27 @@ def publish_player_histories(capture: dict, airflow_run_id: str, connection) -> 
     return submit_batch(
         connection, int(connection.extra_dejson["performance_job_id"]), batch,
         f"performances/{batch}/player-history.jsonl", "".join(records).encode("utf-8"),
-        f"{airflow_run_id}:{batch}",
+        f"{airflow_run_id}:{batch}", job_parameters={"verify_reference": "false"},
     )
 
 
+def player_history_key(prefix: str, slot: datetime, player_id: int) -> str:
+    return f"{prefix}id={player_id}/{slot:%H-%M-%S}.json"
+
+
+def read_player_history(s3, bucket: str, key: str, prefix: str) -> tuple[dict, list]:
+    raw, metadata = read_object(s3, bucket, key)
+    record = staging_record(key, raw, metadata, "player-history", prefix)
+    document = json.loads(raw)
+    history = document.get("history") if isinstance(document, dict) else None
+    if not isinstance(history, list):
+        raise ValueError(f"Missing history array in {key}")
+    return record, history
+
+
 def submit_batch(
-    connection, job_id: int, batch: str, volume_file: str, payload: bytes, submission_key: str
+    connection, job_id: int, batch: str, volume_file: str, payload: bytes, submission_key: str,
+    *, job_parameters: dict[str, str] | None = None,
 ) -> int:
     extra = connection.extra_dejson
     path = f"{extra['volume'].rstrip('/')}/{volume_file}"
@@ -88,7 +113,7 @@ def submit_batch(
             json={
                 "job_id": job_id,
                 "idempotency_token": token,
-                "job_parameters": {"batch": batch, "verify_reference": "false"},
+                "job_parameters": {"batch": batch, **(job_parameters or {})},
             },
             timeout=30,
         )

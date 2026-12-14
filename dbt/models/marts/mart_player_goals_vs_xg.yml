@@ -15,3 +15,5 @@ models:
         data_tests: [not_null]
       - name: goals
         data_tests: [not_null]
+      - name: player_name
+        description: Display name from the latest roster observed for the season.

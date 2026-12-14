@@ -1,0 +1,11 @@
+version: 2
+
+models:
+  - name: dim_date
+    description: One row per UTC calendar day from the first through the latest daily observation.
+    columns:
+      - name: date_key
+        description: Calendar date encoded as YYYYMMDD.
+        data_tests: [unique, not_null]
+      - name: calendar_date
+        data_tests: [unique, not_null]

@@ -1,0 +1,17 @@
+version: 2
+
+models:
+  - name: dim_team
+    description: One FPL team per season with its latest observed name and abbreviation.
+    columns:
+      - name: team_key
+        description: Stable 64-bit hash of the season and FPL team ID.
+        data_tests: [unique, not_null]
+      - name: season
+        data_tests: [not_null]
+      - name: team_id
+        data_tests: [not_null]
+      - name: team_name
+        data_tests: [not_null]
+      - name: team_short_name
+        data_tests: [not_null]

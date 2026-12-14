@@ -12,13 +12,16 @@ class TestHourlyIngestion(unittest.TestCase):
     def test_tasks_have_independent_retries(self):
         self.assertFalse(dag.catchup)
         self.assertEqual(dag.max_active_runs, 1)
-        self.assertEqual(set(dag.task_ids), {"ingest_bootstrap", "ingest_fixtures", "publish_players"})
+        self.assertEqual(set(dag.task_ids), {
+            "ingest_bootstrap", "ingest_fixtures", "publish_players", "publish_fixture_states",
+        })
         for task_id in ("ingest_bootstrap", "ingest_fixtures"):
             task = dag.get_task(task_id)
             self.assertFalse(task.upstream_task_ids)
             self.assertEqual(task.retries, 2)
             self.assertEqual(task.retry_delay, timedelta(minutes=2))
         self.assertEqual(dag.get_task("publish_players").upstream_task_ids, {"ingest_bootstrap"})
+        self.assertEqual(dag.get_task("publish_fixture_states").upstream_task_ids, {"ingest_fixtures"})
 
     @patch.dict(os.environ, {"FPL_SEASON": "2026-27"})
     @patch("fpl_hourly_ingestion.subprocess.run")

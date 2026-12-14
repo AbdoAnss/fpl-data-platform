@@ -1,35 +1,12 @@
-with observations as (
+with daily_prices as (
     select
         season,
         player_id,
-        player_name,
-        price,
-        slot,
-        extracted_at,
-        cast(extracted_at as date) as observation_date
-    from {{ source('fpl_silver', 'silver_player_snapshots') }}
-),
-
-ranked_snapshots as (
-    select
-        *,
-        row_number() over (
-            partition by season, player_id, observation_date
-            order by extracted_at desc, slot desc
-        ) as observation_rank
-    from observations
-),
-
-daily_prices as (
-    select
-        season,
-        player_id,
-        player_name,
+        observed_player_name as player_name,
         observation_date,
         extracted_at,
         price
-    from ranked_snapshots
-    where observation_rank = 1
+    from {{ ref('fact_player_price') }}
 ),
 
 price_history as (

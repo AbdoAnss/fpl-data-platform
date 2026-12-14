@@ -1,0 +1,15 @@
+version: 2
+
+models:
+  - name: mart_player_form
+    description: >-
+      One row per season and player with reported fixtures in the last five
+      completed gameweeks, or all completed gameweeks when fewer than five exist.
+      Totals use captured fixtures and gameweeks_with_history measures coverage.
+    columns:
+      - name: gameweeks_in_window
+        description: Count of completed gameweeks selected from the season calendar.
+        data_tests: [not_null]
+      - name: gameweeks_with_history
+        description: Selected gameweeks with at least one captured fixture row for the player.
+        data_tests: [not_null]

@@ -12,9 +12,9 @@ from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession
 
 from infrastructure.bronze import bronze_client
-from spark.bronze_snapshots import STAGED_SNAPSHOT_SCHEMA, stage_snapshots
+from spark.bronze_snapshots import stage_snapshots
+from spark.fixture_table import load_fixtures, merge_fixture_rows
 from spark.session import local_spark
-from spark.transformations.fixtures import fixture_rows, latest_fixtures
 
 DEFAULT_TABLE = Path(".local/silver/silver_fixtures")
 
@@ -25,25 +25,7 @@ def merge_fixtures(spark: SparkSession, fixtures: DataFrame, target: Path) -> No
         fixtures.write.format("delta").mode("errorifexists").save(location)
         return
 
-    fixtures.createTempView("incoming_fixtures")
-    try:
-        # The input window might be older than what's already in the table.
-        spark.sql(f"""
-            MERGE INTO delta.`{location}` AS target
-            USING incoming_fixtures AS source
-            ON target.season = source.season
-               AND target.fixture_id = source.fixture_id
-            WHEN MATCHED AND (
-                source.extracted_at > target.extracted_at
-                OR (
-                    source.extracted_at = target.extracted_at
-                    AND source.slot > target.slot
-                )
-            ) THEN UPDATE SET *
-            WHEN NOT MATCHED THEN INSERT *
-        """)
-    finally:
-        spark.catalog.dropTempView("incoming_fixtures")
+    merge_fixture_rows(spark, fixtures, f"delta.`{location}`")
 
 
 def main() -> None:
@@ -63,12 +45,7 @@ def main() -> None:
         )
         spark = local_spark("fpl-silver-fixtures")
         try:
-            snapshots = (
-                spark.read.schema(STAGED_SNAPSHOT_SCHEMA)
-                .option("mode", "FAILFAST")
-                .json(str(staged))
-            )
-            fixtures = latest_fixtures(fixture_rows(snapshots)).persist()
+            fixtures = load_fixtures(spark, str(staged)).persist()
             candidate_count = fixtures.count()
             merge_fixtures(spark, fixtures, args.target)
         finally:
