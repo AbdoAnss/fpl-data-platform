@@ -6,7 +6,9 @@ from urllib.parse import quote
 
 from botocore.exceptions import ClientError
 
-from databricks_handoff import player_history_key, read_player_history
+from databricks_handoff import (
+    check_databricks_response, databricks_session, player_history_key, read_player_history,
+)
 from spark.bronze_snapshots import snapshot_prefix
 
 
@@ -17,6 +19,10 @@ def save_coverage(s3, bucket: str, run_id: str, run_time: datetime, plan: dict,
         "season": plan["season"],
         "slot": plan.get("slot"),
         "bootstrap_key": plan.get("bootstrap_key"),
+        "plan_key": plan.get("plan_key"),
+        "roster_count": plan.get("roster_count"),
+        "never_captured_count": plan.get("never_captured_count"),
+        "due_count": plan.get("due_count"),
         "requested_limit": requested_limit,
         "selected_player_ids": plan.get("player_ids", []),
         "verified": [],
@@ -53,12 +59,14 @@ def save_coverage(s3, bucket: str, run_id: str, run_time: datetime, plan: dict,
     report["players_with_appearances"] = sum(entry["has_appearance"] for entry in report["verified"])
     complete = (
         states.get("capture_histories") == "success"
-        and report["selected_count"] == requested_limit
-        and report["verified_count"] == requested_limit
+        and "player_ids" in plan
+        and report["verified_count"] == report["selected_count"]
     )
     report["silver_published"] = states.get("publish_performances") == "success" and silver_run_id is not None
     report["status"] = "failed"
-    if complete and report["silver_published"]:
+    if complete and report["selected_count"] == 0 and states.get("publish_performances") == "skipped":
+        report["status"] = "no_work"
+    elif complete and report["silver_published"]:
         report["status"] = "published"
     elif complete and states.get("publish_performances") == "skipped":
         report["status"] = "bronze_only"
@@ -69,3 +77,20 @@ def save_coverage(s3, bucket: str, run_id: str, run_time: datetime, plan: dict,
         ContentType="application/json",
     )
     return {**report, "report_key": key}
+
+
+def mirror_coverage(report: dict, connection) -> None:
+    """Keep a queryable copy of each Airflow run report in the Databricks volume."""
+    path = f"{connection.extra_dejson['volume'].rstrip('/')}/{report['report_key']}"
+    folder = path.rsplit("/", 1)[0]
+    with databricks_session(connection) as (host, client):
+        directory = client.put(f"{host}/api/2.0/fs/directories{quote(folder)}", timeout=30)
+        check_databricks_response(directory)
+        response = client.put(
+            f"{host}/api/2.0/fs/files{quote(path)}",
+            params={"overwrite": "true"},
+            data=(json.dumps(report) + "\n").encode(),
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=30,
+        )
+        check_databricks_response(response)

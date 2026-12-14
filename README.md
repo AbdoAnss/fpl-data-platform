@@ -5,6 +5,9 @@ their current price. To measure the change yourself, you need at least two
 observations, each with a timestamp. This project collects those observations
 and turns them into data you can query and rebuild.
 
+[Open the interactive dashboard demo](https://abdoanss.github.io/projects/fpl-data-platform).
+The public demo uses a dated snapshot from the Databricks warehouse.
+
 ```mermaid
 flowchart LR
     API[FPL API] --> Go[Go collector]
@@ -63,13 +66,15 @@ make airflow-up
 ```
 
 Open <http://localhost:8080>. On a fresh installation, unpause
-`fpl_hourly_ingestion` in the UI. See the
-[Airflow walkthrough](docs/architecture/airflow.md) for the admin password
-command and a retry exercise.
+`fpl_hourly_ingestion` in the UI. Airflow standalone puts the login
+instructions in its startup logs. To check a retry, compare the slot and
+object key in both attempts of the same task.
 
-`fpl_daily_player_performances` collects and publishes a batch of 50
-player histories at 06:15 UTC. The [daily pipeline setup](docs/architecture/airflow.md#run-the-daily-performance-pipeline)
-shows how it reuses the Databricks connection and how to replay a slot.
+`fpl_hourly_player_performances` collects up to 80 player histories at
+minute 15 of each UTC hour. It starts with players with no saved history,
+then refreshes the oldest captures. Unpause it to begin collection.
+To replay a saved plan, trigger a run with its original UTC `slot` in
+the run configuration.
 
 ## Build and query Silver
 
@@ -84,10 +89,9 @@ make silver-query
 make silver-fixtures DATE=2026-12-13
 ```
 
-The player table stores a row for each captured slot. The fixture table stores
-the latest observed state for each fixture. The
-[Silver walkthrough](docs/architecture/silver.md) explains how the merge
-rules follow from those two grains.
+The [player table](spark/player_snapshot_table.py) stores a row per
+season, player, and slot. The [fixture table](spark/fixture_table.py)
+keeps the latest observed state per season and fixture.
 
 Capture a player's history and build fixture-level rows on demand.
 
@@ -97,13 +101,14 @@ make silver-performances
 ```
 
 This writes `.local/silver/silver_player_performances` with one row per
-season, player, and fixture. The [performance walkthrough](docs/architecture/silver.md#give-player-performances-a-fixture-grain)
-shows how to aggregate xG and points by player.
+season, player, and fixture. The
+[goals-versus-xG model](dbt/models/marts/mart_player_goals_vs_xg.sql)
+shows how to aggregate these rows by player.
 
 For a small batch, `make ingest-player-histories SLOT=2026-12-14T13:00:00Z`
 uses the saved bootstrap at that slot to select 20 players. Use a slot
-you've already captured. The [Bronze walkthrough](docs/architecture/bronze.md#capture-a-batch-of-player-histories)
-shows how to resume after a failed capture.
+you've already captured. Reuse the same slot and limit to resume a failed
+capture from its existing Bronze objects.
 
 Docker runs the services that stay up between jobs. The Airflow image
 builds a copy of the same Go CLI that `make ingest` runs from your terminal.
@@ -115,18 +120,20 @@ Delta table lives under `.local/silver/silver_player_snapshots`. `make down`
 stops the containers while keeping the volumes. Silver runs on demand while
 Airflow collects Bronze in the background.
 
-## Run the player job on Databricks
+## Run Silver on Databricks
 
-The [Databricks walkthrough](docs/architecture/databricks.md) freezes one
-Bronze batch, runs the shared transformation on serverless Spark, and
-checks the published Delta rows against the local result. It uses a
-managed Unity Catalog volume for the two comparison files. With the
-`fpl_databricks` Airflow connection configured, each successful bootstrap
-task also sends its exact slot to the same Databricks job. See the
-[hourly handoff](docs/architecture/airflow.md#hand-one-bronze-object-to-databricks).
+The [Databricks bundle](databricks.yml) defines three serverless Spark jobs
+and a managed Unity Catalog volume. `make databricks-export` freezes a
+Bronze batch and its local Silver result for a reproducible comparison.
+The [Airflow handoff](airflow/dags/databricks_handoff.py) sends each saved
+slot to the matching job and waits for its Delta merge.
 
-The same volume can hold a [frozen performance batch](docs/architecture/databricks.md#publish-fixture-level-performances).
-Its Databricks job publishes one row per season, player, and fixture.
+Configure the Airflow connection `fpl_databricks` with your workspace URL,
+OAuth client ID in Login, and client secret in Password. Add
+`auth_type: oauth-m2m` to the connection's Extra JSON along with `job_id`,
+`fixture_job_id`, `performance_job_id`, and `volume`. Use a service
+principal with access to the three jobs and the volume, and scope its
+credential to `files` and `jobs`.
 
 ## Build Gold models with dbt
 
@@ -143,18 +150,19 @@ make dbt DBT_ARGS='build --select +mart_player_goals_vs_xg'
 
 The [goals-versus-xG model](dbt/models/marts/mart_player_goals_vs_xg.sql)
 sums captured appearances from the fixture fact and gets names from the
-player dimension. See how to
-[trace a total back to the fixtures](docs/architecture/databricks.md#check-the-gold-totals).
+player dimension. Trace each total through the
+[fixture-level fact](dbt/models/facts/fact_player_performance.sql).
+The [dashboard definition](dashboards/fpl_player_watchlist.lvdash.json)
+includes the Watchlist, Player detail, Compare players, and Coverage pages.
 
 ## Read the code in order
 
 | Start here | Question to answer |
 |---|---|
-| [Bronze walkthrough](docs/architecture/bronze.md) and [Go entry point](ingestion/cmd/fpl-ingest/main.go) | What makes two attempts the same capture? |
-| [Airflow walkthrough](docs/architecture/airflow.md) and [hourly DAG](airflow/dags/fpl_hourly_ingestion.py) | What time should a task use when it retries in a different hour? |
-| [Silver walkthrough](docs/architecture/silver.md) and [player transformation](spark/transformations/player_snapshots.py) | What would go wrong if we kept only one row per player? |
+| [Go entry point](ingestion/cmd/fpl-ingest/main.go) | What makes two attempts the same capture? |
+| [Hourly DAG](airflow/dags/fpl_hourly_ingestion.py) | What time should a task use when it retries in a different hour? |
+| [Player transformation](spark/transformations/player_snapshots.py) | What would go wrong if we kept only one row per player? |
 | [Price-change SQL](spark/queries/player_price_changes.sql) | Why does the query order by extraction time? |
 
 Run `make test` for Go and the uv lockfile, `make test-airflow` for the DAG,
 and `make test-silver` for the Spark transformations and Delta writes.
-Each walkthrough ends with a small exercise you can do before moving on.

@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from urllib.parse import quote
 
@@ -15,6 +16,49 @@ from infrastructure.bronze import bronze_client, read_object
 from spark.bronze_snapshots import snapshot_prefix, staging_record
 
 log = logging.getLogger(__name__)
+AIRFLOW_USER_AGENT = "fpl-data-platform-airflow/1.0"
+POLL_INTERVAL_SECONDS = 20
+
+
+@contextmanager
+def databricks_session(connection):
+    host = connection.host.rstrip("/")
+    if not host.startswith("https://") or not connection.password:
+        raise AirflowFailException("fpl_databricks needs a workspace HTTPS URL and a credential.")
+    with requests.Session() as client:
+        client.headers["User-Agent"] = AIRFLOW_USER_AGENT
+        if connection.extra_dejson.get("auth_type") == "oauth-m2m":
+            if not connection.login:
+                raise AirflowFailException("fpl_databricks needs the OAuth client ID in Login.")
+            response = client.post(
+                f"{host}/oidc/v1/token",
+                auth=(connection.login, connection.password),
+                data={"grant_type": "client_credentials", "scope": "files jobs"},
+                timeout=30,
+                allow_redirects=False,
+            )
+            # OAuth endpoints can return 400 for permanent credential or scope errors.
+            if response.status_code == 400 or 300 <= response.status_code < 400:
+                raise AirflowFailException(
+                    f"Databricks rejected the fpl_databricks OAuth exchange (HTTP {response.status_code}). "
+                    "Check the workspace URL, client secret, and OAuth scopes."
+                )
+            check_databricks_response(response)
+            access_token = response.json()["access_token"]
+        else:
+            access_token = connection.password
+        client.headers["Authorization"] = f"Bearer {access_token}"
+        yield host, client
+
+
+def check_databricks_response(response: requests.Response) -> None:
+    if response.status_code in {401, 403}:
+        # Job and Files API retries cannot repair a revoked, restricted, or expired credential.
+        raise AirflowFailException(
+            f"Databricks rejected the fpl_databricks credential (HTTP {response.status_code}). "
+            "Check its expiry, scopes, and workspace permissions."
+        )
+    response.raise_for_status()
 
 
 def read_slot_snapshot(capture: dict[str, str], endpoint: str) -> tuple[datetime, str, bytes]:
@@ -68,7 +112,11 @@ def publish_player_histories(capture: dict, airflow_run_id: str, connection) -> 
         "Player history coverage slot=%s requested=%d verified=%d with_fixture_rows=%d",
         capture["slot"], len(capture["player_ids"]), len(records), with_fixtures,
     )
-    batch = f"daily/{season}/{slot:%Y-%m-%d}/{slot:%H-%M-%S}"
+    batch = f"hourly/{season}/{slot:%Y-%m-%d}/{slot:%H-%M-%S}"
+    if capture.get("partial"):
+        # Keep partial and complete replays in separate immutable files.
+        subset = ",".join(str(player_id) for player_id in capture["player_ids"])
+        batch += "-partial-" + hashlib.sha256(subset.encode()).hexdigest()[:12]
     return submit_batch(
         connection, int(connection.extra_dejson["performance_job_id"]), batch,
         f"performances/{batch}/player-history.jsonl", "".join(records).encode("utf-8"),
@@ -97,16 +145,11 @@ def submit_batch(
     extra = connection.extra_dejson
     path = f"{extra['volume'].rstrip('/')}/{volume_file}"
     folder, filename = path.rsplit("/", 1)
-    host = connection.host.rstrip("/")
-    if not host.startswith("https://") or not connection.password:
-        raise AirflowFailException("fpl_databricks needs a workspace HTTPS URL and a token")
-
     # The same task retry gets the same remote run. A new Airflow run can
     # deliberately submit the slot again to exercise the Silver merge.
     token = hashlib.sha256(f"{job_id}:{submission_key}".encode("utf-8")).hexdigest()
 
-    with requests.Session() as client:
-        client.headers["Authorization"] = f"Bearer {connection.password}"
+    with databricks_session(connection) as (host, client):
         upload_once(client, host, folder, payload, filename=filename)
         response = client.post(
             f"{host}/api/2.2/jobs/run-now",
@@ -117,7 +160,7 @@ def submit_batch(
             },
             timeout=30,
         )
-        response.raise_for_status()
+        check_databricks_response(response)
         run_id = response.json()["run_id"]
         log.info("Databricks run_id=%s for batch %s", run_id, batch)
         wait_for_run(client, host, run_id)
@@ -128,7 +171,7 @@ def upload_once(
     client: requests.Session, host: str, folder: str, payload: bytes, *, filename: str = "bootstrap.jsonl"
 ) -> None:
     response = client.put(f"{host}/api/2.0/fs/directories{quote(folder)}", timeout=30)
-    response.raise_for_status()
+    check_databricks_response(response)
 
     url = f"{host}/api/2.0/fs/files{quote(folder)}/{filename}"
     response = client.put(
@@ -140,22 +183,22 @@ def upload_once(
     )
     if already_exists:
         existing = client.get(url, timeout=30)
-        existing.raise_for_status()
+        check_databricks_response(existing)
         if existing.content != payload:
             raise AirflowFailException(f"Databricks volume already contains different bytes at {folder}")
         return
-    response.raise_for_status()
+    check_databricks_response(response)
 
 
 def wait_for_run(client: requests.Session, host: str, run_id: int) -> None:
     # Airflow bounds the wait with the task execution timeout.
     while True:
         response = client.get(f"{host}/api/2.2/jobs/runs/get", params={"run_id": run_id}, timeout=30)
-        response.raise_for_status()
+        check_databricks_response(response)
         state = response.json()["state"]
         if state.get("result_state") == "SUCCESS":
             return
         if state["life_cycle_state"] in {"TERMINATED", "SKIPPED", "INTERNAL_ERROR"}:
             result = state.get("result_state") or state["life_cycle_state"]
             raise AirflowFailException(f"Databricks run {run_id} ended with {result}. Inspect the run before resubmitting.")
-        time.sleep(10)
+        time.sleep(POLL_INTERVAL_SECONDS)

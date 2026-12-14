@@ -1,0 +1,2772 @@
+{
+  "datasets": [
+    {
+      "name": "coverage",
+      "displayName": "Current roster coverage",
+      "queryLines": [
+        "WITH \n",
+        "latest_roster_slot AS (\n",
+        "    SELECT season, slot\n",
+        "    FROM workspace.default.silver_player_snapshots\n",
+        "    ORDER BY season DESC, slot DESC\n",
+        "    LIMIT 1\n",
+        "),\n",
+        "roster AS (\n",
+        "    SELECT snapshot.season, snapshot.player_id, snapshot.player_name, snapshot.team_id,\n",
+        "           snapshot.extracted_at, snapshot.price, snapshot.ownership_pct\n",
+        "    FROM workspace.default.silver_player_snapshots AS snapshot\n",
+        "    JOIN latest_roster_slot AS latest\n",
+        "      ON snapshot.season = latest.season AND snapshot.slot = latest.slot\n",
+        "),\n",
+        "history_by_player AS (\n",
+        "    SELECT fixture.season, fixture.player_id,\n",
+        "           MAX(fixture.extracted_at) AS last_history_at,\n",
+        "           COUNT(*) AS fixture_count,\n",
+        "           COUNT_IF(fixture.minutes > 0) AS appearance_count\n",
+        "    FROM workspace.fpl_gold.fact_player_performance AS fixture\n",
+        "    JOIN latest_roster_slot AS latest ON fixture.season = latest.season\n",
+        "    GROUP BY fixture.season, fixture.player_id\n",
+        "),\n",
+        "coverage_totals AS (\n",
+        "    SELECT MAX(roster.season) AS season,\n",
+        "           MAX(roster.extracted_at) AS latest_roster_at,\n",
+        "           COUNT(*) AS roster_players,\n",
+        "           COUNT_IF(history.fixture_count > 0) AS history_players,\n",
+        "           COUNT_IF(history.fixture_count IS NULL) AS awaiting_history_players,\n",
+        "           COUNT_IF(history.appearance_count > 0) AS appearance_players\n",
+        "    FROM roster\n",
+        "    LEFT JOIN history_by_player AS history USING (season, player_id)\n",
+        "),\n",
+        "latest_attempt AS (\n",
+        "    SELECT coverage.*\n",
+        "    FROM workspace.fpl_gold.mart_player_history_coverage AS coverage\n",
+        "    JOIN latest_roster_slot AS latest ON coverage.season = latest.season\n",
+        "    ORDER BY coverage.recorded_at DESC, coverage.run_id DESC\n",
+        "    LIMIT 1\n",
+        "),\n",
+        "latest_published AS (\n",
+        "    SELECT coverage.*\n",
+        "    FROM workspace.fpl_gold.mart_player_history_coverage AS coverage\n",
+        "    JOIN latest_roster_slot AS latest ON coverage.season = latest.season\n",
+        "    WHERE coverage.status = 'published' AND coverage.silver_published\n",
+        "    ORDER BY coverage.slot DESC, coverage.recorded_at DESC, coverage.run_id DESC\n",
+        "    LIMIT 1\n",
+        ")\n",
+        "SELECT totals.*,\n",
+        "       CAST(TRY_DIVIDE(totals.history_players, totals.roster_players) AS DOUBLE) AS history_coverage_ratio,\n",
+        "       CAST(ROUND(100 * TRY_DIVIDE(totals.history_players, totals.roster_players), 1) AS DOUBLE) AS history_coverage_pct,\n",
+        "       published.slot_utc AS last_published_slot,\n",
+        "       published.recorded_at AS last_published_at,\n",
+        "       COALESCE(attempt.status, 'No runs') AS status,\n",
+        "       attempt.recorded_at AS last_attempt_at,\n",
+        "       CONCAT(attempt.verified_count, ' / ', attempt.selected_count) AS histories_verified,\n",
+        "       attempt.players_with_appearances,\n",
+        "       published.verified_count AS last_published_histories,\n",
+        "       attempt.due_count AS due_at_last_run_start,\n",
+        "       attempt.never_captured_count AS never_captured_at_last_run_start\n",
+        "FROM coverage_totals AS totals\n",
+        "LEFT JOIN latest_attempt AS attempt ON TRUE\n",
+        "LEFT JOIN latest_published AS published ON TRUE"
+      ]
+    },
+    {
+      "name": "form_leaders",
+      "displayName": "Recent form leaders",
+      "queryLines": [
+        "SELECT player, player_name, team_name, history_status, points, minutes, appearances,\n",
+        "       weeks_captured, points_per_90, price, ownership_pct, first_gameweek_id, last_gameweek_id\n",
+        "FROM (\n",
+        "WITH \n",
+        "latest_roster_slot AS (\n",
+        "    SELECT season, slot\n",
+        "    FROM workspace.default.silver_player_snapshots\n",
+        "    ORDER BY season DESC, slot DESC\n",
+        "    LIMIT 1\n",
+        "),\n",
+        "roster AS (\n",
+        "    SELECT snapshot.season, snapshot.player_id, snapshot.player_name, snapshot.team_id,\n",
+        "           snapshot.extracted_at, snapshot.price, snapshot.ownership_pct\n",
+        "    FROM workspace.default.silver_player_snapshots AS snapshot\n",
+        "    JOIN latest_roster_slot AS latest\n",
+        "      ON snapshot.season = latest.season AND snapshot.slot = latest.slot\n",
+        ")\n",
+        "SELECT\n",
+        "    CONCAT(roster.player_name, ' (#', roster.player_id, ')') AS player,\n",
+        "    roster.player_name,\n",
+        "    COALESCE(team.team_name, 'Unmapped team') AS team_name,\n",
+        "    CASE WHEN form.appearances > 0 THEN 'Has recorded appearances'\n",
+        "         ELSE 'History without appearances' END AS history_status,\n",
+        "    form.points, form.minutes, form.appearances, form.goals, form.expected_goals,\n",
+        "    CONCAT(form.gameweeks_with_history, '/', form.gameweeks_in_window) AS weeks_captured,\n",
+        "    CAST(ROUND(TRY_DIVIDE(form.points * 90, form.minutes), 2) AS DOUBLE) AS points_per_90,\n",
+        "    roster.price, roster.ownership_pct, form.first_gameweek_id, form.last_gameweek_id\n",
+        "FROM roster\n",
+        "JOIN workspace.fpl_gold.mart_player_form AS form USING (season, player_id)\n",
+        "LEFT JOIN workspace.fpl_gold.dim_team AS team\n",
+        "    ON roster.season = team.season AND roster.team_id = team.team_id\n",
+        ") AS recent_form\n",
+        "WHERE appearances > 0\n",
+        "ORDER BY points DESC, minutes DESC, player\n",
+        "LIMIT 12"
+      ]
+    },
+    {
+      "name": "market_moves",
+      "displayName": "Latest observed price moves",
+      "queryLines": [
+        "WITH \n",
+        "latest_roster_slot AS (\n",
+        "    SELECT season, slot\n",
+        "    FROM workspace.default.silver_player_snapshots\n",
+        "    ORDER BY season DESC, slot DESC\n",
+        "    LIMIT 1\n",
+        "),\n",
+        "roster AS (\n",
+        "    SELECT snapshot.season, snapshot.player_id, snapshot.player_name, snapshot.team_id,\n",
+        "           snapshot.extracted_at, snapshot.price, snapshot.ownership_pct\n",
+        "    FROM workspace.default.silver_player_snapshots AS snapshot\n",
+        "    JOIN latest_roster_slot AS latest\n",
+        "      ON snapshot.season = latest.season AND snapshot.slot = latest.slot\n",
+        "),\n",
+        "history_by_player AS (\n",
+        "    SELECT fixture.season, fixture.player_id,\n",
+        "           MAX(fixture.extracted_at) AS last_history_at,\n",
+        "           COUNT(*) AS fixture_count,\n",
+        "           COUNT_IF(fixture.minutes > 0) AS appearance_count\n",
+        "    FROM workspace.fpl_gold.fact_player_performance AS fixture\n",
+        "    JOIN latest_roster_slot AS latest ON fixture.season = latest.season\n",
+        "    GROUP BY fixture.season, fixture.player_id\n",
+        "),\n",
+        "market_days AS (\n",
+        "    SELECT DISTINCT price.season, price.observation_date\n",
+        "    FROM workspace.fpl_gold.mart_player_price_changes AS price\n",
+        "    JOIN latest_roster_slot AS latest ON price.season = latest.season\n",
+        "),\n",
+        "comparable_days AS (\n",
+        "    SELECT season, observation_date,\n",
+        "           LAG(observation_date) OVER (PARTITION BY season ORDER BY observation_date) AS previous_date\n",
+        "    FROM market_days\n",
+        "),\n",
+        "moves AS (\n",
+        "    SELECT price.*\n",
+        "    FROM workspace.fpl_gold.mart_player_price_changes AS price\n",
+        "    JOIN comparable_days AS comparison\n",
+        "        ON price.season = comparison.season AND price.observation_date = comparison.observation_date\n",
+        "       AND price.previous_observation_date = comparison.previous_date\n",
+        "    JOIN roster ON roster.season = price.season AND roster.player_id = price.player_id\n",
+        "    WHERE price.price_change <> 0\n",
+        "),\n",
+        "latest_move_day AS (\n",
+        "    SELECT MAX(observation_date) AS observation_date FROM moves\n",
+        ")\n",
+        "SELECT\n",
+        "    CONCAT(roster.player_name, ' (#', roster.player_id, ')') AS player,\n",
+        "    COALESCE(team.team_name, 'Unmapped team') AS team_name,\n",
+        "    CASE WHEN history.fixture_count IS NULL THEN 'No fixture history'\n",
+        "         WHEN history.appearance_count = 0 THEN 'History without appearances'\n",
+        "         ELSE 'Has recorded appearances' END AS history_status,\n",
+        "    moves.price, moves.price_change,\n",
+        "    ownership.ownership_pct,\n",
+        "    ownership.ownership_pct - previous.ownership_pct AS ownership_change_pp,\n",
+        "    moves.observation_date, moves.previous_observation_date,\n",
+        "    DATEDIFF(moves.observation_date, moves.previous_observation_date) AS market_day_gap,\n",
+        "    CASE WHEN DATEDIFF(moves.observation_date, moves.previous_observation_date) = 1 THEN 'Previous day'\n",
+        "         ELSE 'Earlier observed day' END AS market_comparison_status,\n",
+        "    IF(moves.price_change > 0, 'Rise', 'Fall') AS movement\n",
+        "FROM moves\n",
+        "JOIN latest_move_day USING (observation_date)\n",
+        "JOIN roster\n",
+        "    ON moves.season = roster.season AND moves.player_id = roster.player_id\n",
+        "LEFT JOIN history_by_player AS history\n",
+        "    ON roster.season = history.season AND roster.player_id = history.player_id\n",
+        "LEFT JOIN workspace.fpl_gold.dim_team AS team\n",
+        "    ON roster.season = team.season AND roster.team_id = team.team_id\n",
+        "LEFT JOIN workspace.fpl_gold.fact_player_ownership AS ownership\n",
+        "    ON moves.season = ownership.season AND moves.player_id = ownership.player_id\n",
+        "   AND moves.observation_date = ownership.observation_date\n",
+        "LEFT JOIN workspace.fpl_gold.fact_player_ownership AS previous\n",
+        "    ON moves.season = previous.season AND moves.player_id = previous.player_id\n",
+        "   AND moves.previous_observation_date = previous.observation_date\n",
+        "ORDER BY ABS(moves.price_change) DESC, moves.price_change DESC, player\n",
+        "LIMIT 12"
+      ]
+    },
+    {
+      "name": "watchlist",
+      "displayName": "Current roster watchlist",
+      "queryLines": [
+        "WITH \n",
+        "latest_roster_slot AS (\n",
+        "    SELECT season, slot\n",
+        "    FROM workspace.default.silver_player_snapshots\n",
+        "    ORDER BY season DESC, slot DESC\n",
+        "    LIMIT 1\n",
+        "),\n",
+        "roster AS (\n",
+        "    SELECT snapshot.season, snapshot.player_id, snapshot.player_name, snapshot.team_id,\n",
+        "           snapshot.extracted_at, snapshot.price, snapshot.ownership_pct\n",
+        "    FROM workspace.default.silver_player_snapshots AS snapshot\n",
+        "    JOIN latest_roster_slot AS latest\n",
+        "      ON snapshot.season = latest.season AND snapshot.slot = latest.slot\n",
+        "),\n",
+        "history_by_player AS (\n",
+        "    SELECT fixture.season, fixture.player_id,\n",
+        "           MAX(fixture.extracted_at) AS last_history_at,\n",
+        "           COUNT(*) AS fixture_count,\n",
+        "           COUNT_IF(fixture.minutes > 0) AS appearance_count\n",
+        "    FROM workspace.fpl_gold.fact_player_performance AS fixture\n",
+        "    JOIN latest_roster_slot AS latest ON fixture.season = latest.season\n",
+        "    GROUP BY fixture.season, fixture.player_id\n",
+        "),\n",
+        "daily_price AS (\n",
+        "    SELECT season, player_id, observation_date, previous_observation_date, price_change\n",
+        "    FROM workspace.fpl_gold.mart_player_price_changes\n",
+        "    QUALIFY ROW_NUMBER() OVER (\n",
+        "        PARTITION BY season, player_id ORDER BY observation_date DESC\n",
+        "    ) = 1\n",
+        "),\n",
+        "ownership_history AS (\n",
+        "    SELECT season, player_id, observation_date,\n",
+        "           ownership_pct - LAG(ownership_pct) OVER (\n",
+        "               PARTITION BY season, player_id ORDER BY observation_date\n",
+        "           ) AS ownership_change_pp\n",
+        "    FROM workspace.fpl_gold.fact_player_ownership\n",
+        ")\n",
+        "SELECT\n",
+        "    roster.season,\n",
+        "    roster.player_id,\n",
+        "    roster.player_name,\n",
+        "    CONCAT(roster.player_name, ' (#', roster.player_id, ')') AS player,\n",
+        "    COALESCE(team.team_name, 'Unmapped team') AS team_name,\n",
+        "    team.team_short_name,\n",
+        "    CASE WHEN history.fixture_count IS NULL THEN 'No fixture history'\n",
+        "         WHEN history.appearance_count = 0 THEN 'History without appearances'\n",
+        "         ELSE 'Has recorded appearances' END AS history_status,\n",
+        "    history.last_history_at,\n",
+        "    history.fixture_count,\n",
+        "    history.appearance_count AS season_appearances,\n",
+        "    form.first_gameweek_id, form.last_gameweek_id,\n",
+        "    form.gameweeks_with_history,\n",
+        "    form.gameweeks_in_window,\n",
+        "    CONCAT(form.gameweeks_with_history, '/', form.gameweeks_in_window) AS weeks_captured,\n",
+        "    form.points, form.goals, form.expected_goals, form.assists, form.minutes, form.appearances,\n",
+        "    CAST(ROUND(TRY_DIVIDE(form.points * 90, form.minutes), 2) AS DOUBLE) AS points_per_90,\n",
+        "    CAST(ROUND(TRY_DIVIDE(form.expected_goals * 90, form.minutes), 2) AS DOUBLE) AS xg_per_90,\n",
+        "    roster.price, roster.ownership_pct,\n",
+        "    price.price_change,\n",
+        "    ownership.ownership_change_pp,\n",
+        "    price.observation_date,\n",
+        "    price.previous_observation_date,\n",
+        "    DATEDIFF(price.observation_date, price.previous_observation_date) AS market_day_gap,\n",
+        "    CASE WHEN price.previous_observation_date IS NULL THEN 'Awaiting prior observation'\n",
+        "         WHEN DATEDIFF(price.observation_date, price.previous_observation_date) = 1 THEN 'Previous day'\n",
+        "         ELSE 'Earlier observed day' END AS market_comparison_status\n",
+        "FROM roster\n",
+        "LEFT JOIN history_by_player AS history USING (season, player_id)\n",
+        "LEFT JOIN workspace.fpl_gold.dim_team AS team\n",
+        "    ON roster.season = team.season AND roster.team_id = team.team_id\n",
+        "LEFT JOIN workspace.fpl_gold.mart_player_form AS form\n",
+        "    ON roster.season = form.season AND roster.player_id = form.player_id\n",
+        "LEFT JOIN daily_price AS price\n",
+        "    ON roster.season = price.season AND roster.player_id = price.player_id\n",
+        "LEFT JOIN ownership_history AS ownership\n",
+        "    ON price.season = ownership.season AND price.player_id = ownership.player_id\n",
+        "   AND price.observation_date = ownership.observation_date\n",
+        "ORDER BY points DESC NULLS LAST, ownership_pct DESC NULLS LAST, player"
+      ]
+    },
+    {
+      "name": "gameweek_points",
+      "displayName": "Season gameweek points",
+      "queryLines": [
+        "SELECT\n",
+        "    CONCAT(player.player_name, ' (#', player.player_id, ')') AS player,\n",
+        "    performance.gameweek_id,\n",
+        "    CONCAT('GW ', performance.gameweek_id) AS gameweek,\n",
+        "    performance.points\n",
+        "FROM workspace.fpl_gold.int_player_gameweek_performance AS performance\n",
+        "JOIN workspace.fpl_gold.dim_player AS player\n",
+        "    ON performance.season = player.season AND performance.player_id = player.player_id\n",
+        "WHERE performance.season = (SELECT MAX(season) FROM workspace.fpl_gold.dim_player)\n",
+        "ORDER BY performance.gameweek_id"
+      ]
+    },
+    {
+      "name": "latest_fixtures",
+      "displayName": "Season fixture results",
+      "queryLines": [
+        "SELECT\n",
+        "    CONCAT(player.player_name, ' (#', player.player_id, ')') AS player,\n",
+        "    fact.gameweek_id,\n",
+        "    CONCAT('GW ', fact.gameweek_id) AS gameweek,\n",
+        "    CASE WHEN gameweek.is_finished THEN 'Finished'\n",
+        "         WHEN gameweek.is_finished IS NULL THEN 'Unknown'\n",
+        "         ELSE 'Open' END AS gameweek_status,\n",
+        "    CONCAT(COALESCE(opponent.team_name, CONCAT('Team #', fact.opponent_team_id)),\n",
+        "           IF(fact.was_home, ' (H)', ' (A)')) AS opponent,\n",
+        "    COALESCE(opponent.team_name, CONCAT('Team #', fact.opponent_team_id)) AS opponent_name,\n",
+        "    IF(fact.was_home, 'Home', 'Away') AS venue,\n",
+        "    fact.fixture_id, fact.minutes, fact.goals, fact.expected_goals, fact.assists,\n",
+        "    fact.expected_assists, fact.points, fact.kickoff_at\n",
+        "FROM workspace.fpl_gold.fact_player_performance AS fact\n",
+        "JOIN workspace.fpl_gold.dim_player AS player ON fact.player_key = player.player_key\n",
+        "LEFT JOIN workspace.fpl_gold.dim_team AS opponent ON fact.opponent_team_key = opponent.team_key\n",
+        "LEFT JOIN workspace.fpl_gold.dim_gameweek AS gameweek ON fact.gameweek_key = gameweek.gameweek_key\n",
+        "WHERE fact.season = (SELECT MAX(season) FROM workspace.fpl_gold.dim_player)\n",
+        "ORDER BY fact.kickoff_at DESC NULLS LAST, fact.gameweek_id DESC"
+      ]
+    },
+    {
+      "name": "trends",
+      "displayName": "Daily price and ownership",
+      "queryLines": [
+        "SELECT\n",
+        "    price.observation_date,\n",
+        "    CONCAT(player.player_name, ' (#', player.player_id, ')') AS player,\n",
+        "    price.price,\n",
+        "    ownership.ownership_pct\n",
+        "FROM workspace.fpl_gold.fact_player_price AS price\n",
+        "JOIN workspace.fpl_gold.fact_player_ownership AS ownership\n",
+        "    ON price.player_key = ownership.player_key AND price.date_key = ownership.date_key\n",
+        "JOIN workspace.fpl_gold.dim_player AS player ON price.player_key = player.player_key\n",
+        "WHERE price.season = (SELECT MAX(season) FROM workspace.fpl_gold.dim_player)\n",
+        "  AND price.observation_date >= DATE_SUB(\n",
+        "      (SELECT MAX(observation_date) FROM workspace.fpl_gold.fact_player_price), 29\n",
+        "  )"
+      ]
+    },
+    {
+      "name": "finishing_comparison",
+      "displayName": "Finishing over five completed gameweeks",
+      "queryLines": [
+        "SELECT player, team_name, history_status, goals, expected_goals,\n",
+        "       goals - expected_goals AS goals_above_xg, minutes, appearances, weeks_captured, price,\n",
+        "       CASE WHEN goals > expected_goals THEN 'Above xG'\n",
+        "            WHEN goals < expected_goals THEN 'Below xG'\n",
+        "            ELSE 'At xG' END AS finishing_gap\n",
+        "FROM (\n",
+        "WITH \n",
+        "latest_roster_slot AS (\n",
+        "    SELECT season, slot\n",
+        "    FROM workspace.default.silver_player_snapshots\n",
+        "    ORDER BY season DESC, slot DESC\n",
+        "    LIMIT 1\n",
+        "),\n",
+        "roster AS (\n",
+        "    SELECT snapshot.season, snapshot.player_id, snapshot.player_name, snapshot.team_id,\n",
+        "           snapshot.extracted_at, snapshot.price, snapshot.ownership_pct\n",
+        "    FROM workspace.default.silver_player_snapshots AS snapshot\n",
+        "    JOIN latest_roster_slot AS latest\n",
+        "      ON snapshot.season = latest.season AND snapshot.slot = latest.slot\n",
+        ")\n",
+        "SELECT\n",
+        "    CONCAT(roster.player_name, ' (#', roster.player_id, ')') AS player,\n",
+        "    roster.player_name,\n",
+        "    COALESCE(team.team_name, 'Unmapped team') AS team_name,\n",
+        "    CASE WHEN form.appearances > 0 THEN 'Has recorded appearances'\n",
+        "         ELSE 'History without appearances' END AS history_status,\n",
+        "    form.points, form.minutes, form.appearances, form.goals, form.expected_goals,\n",
+        "    CONCAT(form.gameweeks_with_history, '/', form.gameweeks_in_window) AS weeks_captured,\n",
+        "    CAST(ROUND(TRY_DIVIDE(form.points * 90, form.minutes), 2) AS DOUBLE) AS points_per_90,\n",
+        "    roster.price, roster.ownership_pct, form.first_gameweek_id, form.last_gameweek_id\n",
+        "FROM roster\n",
+        "JOIN workspace.fpl_gold.mart_player_form AS form USING (season, player_id)\n",
+        "LEFT JOIN workspace.fpl_gold.dim_team AS team\n",
+        "    ON roster.season = team.season AND roster.team_id = team.team_id\n",
+        ") AS recent_form\n",
+        "WHERE minutes >= 90 AND expected_goals IS NOT NULL\n",
+        "ORDER BY goals_above_xg DESC, player"
+      ]
+    },
+    {
+      "name": "weekly_points_grid",
+      "displayName": "Player points by completed gameweek",
+      "queryLines": [
+        "WITH ranked_gameweeks AS (\n",
+        "    SELECT\n",
+        "        season,\n",
+        "        gameweek_id,\n",
+        "        gameweek_key,\n",
+        "        ROW_NUMBER() OVER (PARTITION BY season ORDER BY gameweek_id DESC) AS completed_rank\n",
+        "    FROM workspace.fpl_gold.dim_gameweek\n",
+        "    WHERE is_finished\n",
+        "      AND season = (SELECT MAX(season) FROM workspace.fpl_gold.dim_player)\n",
+        ")\n",
+        "SELECT\n",
+        "    CONCAT(form.player_name, ' (#', form.player_id, ')') AS player,\n",
+        "    CONCAT('GW ', LPAD(CAST(gameweek.gameweek_id AS STRING), 2, '0')) AS gameweek,\n",
+        "    performance.points\n",
+        "FROM workspace.fpl_gold.mart_player_form AS form\n",
+        "JOIN ranked_gameweeks AS gameweek\n",
+        "    ON form.season = gameweek.season AND gameweek.completed_rank <= 5\n",
+        "LEFT JOIN workspace.fpl_gold.int_player_gameweek_performance AS performance\n",
+        "    ON form.season = performance.season AND form.player_id = performance.player_id\n",
+        "    AND gameweek.gameweek_key = performance.gameweek_key\n",
+        "WHERE form.appearances > 0\n",
+        "ORDER BY form.points DESC, player, gameweek"
+      ]
+    },
+    {
+      "name": "coverage_runs",
+      "displayName": "Recent collection runs",
+      "queryLines": [
+        "WITH latest_season AS (\n",
+        "    SELECT MAX(season) AS season FROM workspace.default.silver_player_snapshots\n",
+        "),\n",
+        "recent AS (\n",
+        "    SELECT coverage.*\n",
+        "    FROM workspace.fpl_gold.mart_player_history_coverage AS coverage\n",
+        "    JOIN latest_season USING (season)\n",
+        "    QUALIFY ROW_NUMBER() OVER (\n",
+        "        ORDER BY coverage.recorded_at DESC, coverage.run_id DESC\n",
+        "    ) <= 24\n",
+        ")\n",
+        "SELECT\n",
+        "    run_id,\n",
+        "    COALESCE(slot, recorded_at) AS run_sort_at,\n",
+        "    slot_utc,\n",
+        "    recorded_at,\n",
+        "    status,\n",
+        "    roster_count,\n",
+        "    never_captured_count,\n",
+        "    due_count,\n",
+        "    GREATEST(due_count - never_captured_count, 0) AS due_refresh_count,\n",
+        "    requested_limit,\n",
+        "    selected_count,\n",
+        "    verified_count,\n",
+        "    players_with_appearances,\n",
+        "    silver_run_id,\n",
+        "    silver_published\n",
+        "FROM recent\n",
+        "ORDER BY recorded_at DESC"
+      ]
+    },
+    {
+      "name": "coverage_curve",
+      "displayName": "Collection backlog at run start",
+      "queryLines": [
+        "WITH latest_season AS (\n",
+        "    SELECT MAX(season) AS season FROM workspace.default.silver_player_snapshots\n",
+        "),\n",
+        "recent AS (\n",
+        "    SELECT coverage.slot,\n",
+        "           coverage.roster_count,\n",
+        "           coverage.roster_count - coverage.due_count AS fresh_histories,\n",
+        "           coverage.roster_count - coverage.never_captured_count AS cumulative_history_players,\n",
+        "           GREATEST(coverage.due_count - coverage.never_captured_count, 0) AS due_refreshes,\n",
+        "           coverage.never_captured_count AS never_captured\n",
+        "    FROM workspace.fpl_gold.mart_player_history_coverage AS coverage\n",
+        "    JOIN latest_season USING (season)\n",
+        "    WHERE coverage.slot IS NOT NULL\n",
+        "      AND coverage.roster_count IS NOT NULL\n",
+        "      AND coverage.never_captured_count IS NOT NULL\n",
+        "      AND coverage.due_count IS NOT NULL\n",
+        "    QUALIFY ROW_NUMBER() OVER (\n",
+        "        PARTITION BY coverage.slot ORDER BY coverage.recorded_at DESC, coverage.run_id DESC\n",
+        "    ) = 1\n",
+        "    ORDER BY coverage.slot DESC\n",
+        "    LIMIT 48\n",
+        ")\n",
+        "SELECT slot, roster_count AS roster_players,\n",
+        "       cumulative_history_players,\n",
+        "       backlog, player_count\n",
+        "FROM recent\n",
+        "UNPIVOT (\n",
+        "    player_count FOR backlog IN (\n",
+        "        fresh_histories AS `Fresh`, due_refreshes AS `Due for refresh`, never_captured AS `Never captured`\n",
+        "    )\n",
+        ")\n",
+        "ORDER BY slot, backlog"
+      ]
+    },
+    {
+      "name": "opportunities",
+      "displayName": "Ownership vs recent returns",
+      "queryLines": [
+        "SELECT player, team_name, history_status, ownership_pct, points_per_90,\n",
+        "       minutes, price, weeks_captured, points, appearances\n",
+        "FROM (\n",
+        "WITH \n",
+        "latest_roster_slot AS (\n",
+        "    SELECT season, slot\n",
+        "    FROM workspace.default.silver_player_snapshots\n",
+        "    ORDER BY season DESC, slot DESC\n",
+        "    LIMIT 1\n",
+        "),\n",
+        "roster AS (\n",
+        "    SELECT snapshot.season, snapshot.player_id, snapshot.player_name, snapshot.team_id,\n",
+        "           snapshot.extracted_at, snapshot.price, snapshot.ownership_pct\n",
+        "    FROM workspace.default.silver_player_snapshots AS snapshot\n",
+        "    JOIN latest_roster_slot AS latest\n",
+        "      ON snapshot.season = latest.season AND snapshot.slot = latest.slot\n",
+        ")\n",
+        "SELECT\n",
+        "    CONCAT(roster.player_name, ' (#', roster.player_id, ')') AS player,\n",
+        "    roster.player_name,\n",
+        "    COALESCE(team.team_name, 'Unmapped team') AS team_name,\n",
+        "    CASE WHEN form.appearances > 0 THEN 'Has recorded appearances'\n",
+        "         ELSE 'History without appearances' END AS history_status,\n",
+        "    form.points, form.minutes, form.appearances, form.goals, form.expected_goals,\n",
+        "    CONCAT(form.gameweeks_with_history, '/', form.gameweeks_in_window) AS weeks_captured,\n",
+        "    CAST(ROUND(TRY_DIVIDE(form.points * 90, form.minutes), 2) AS DOUBLE) AS points_per_90,\n",
+        "    roster.price, roster.ownership_pct, form.first_gameweek_id, form.last_gameweek_id\n",
+        "FROM roster\n",
+        "JOIN workspace.fpl_gold.mart_player_form AS form USING (season, player_id)\n",
+        "LEFT JOIN workspace.fpl_gold.dim_team AS team\n",
+        "    ON roster.season = team.season AND roster.team_id = team.team_id\n",
+        ") AS recent_form\n",
+        "WHERE minutes >= 180 AND ownership_pct IS NOT NULL AND points_per_90 IS NOT NULL\n",
+        "ORDER BY points_per_90 DESC, minutes DESC, player"
+      ]
+    },
+    {
+      "name": "player_profile",
+      "displayName": "Player history profile",
+      "queryLines": [
+        "WITH \n",
+        "latest_roster_slot AS (\n",
+        "    SELECT season, slot\n",
+        "    FROM workspace.default.silver_player_snapshots\n",
+        "    ORDER BY season DESC, slot DESC\n",
+        "    LIMIT 1\n",
+        "),\n",
+        "roster AS (\n",
+        "    SELECT snapshot.season, snapshot.player_id, snapshot.player_name, snapshot.team_id,\n",
+        "           snapshot.extracted_at, snapshot.price, snapshot.ownership_pct\n",
+        "    FROM workspace.default.silver_player_snapshots AS snapshot\n",
+        "    JOIN latest_roster_slot AS latest\n",
+        "      ON snapshot.season = latest.season AND snapshot.slot = latest.slot\n",
+        "),\n",
+        "history_by_player AS (\n",
+        "    SELECT fixture.season, fixture.player_id,\n",
+        "           MAX(fixture.extracted_at) AS last_history_at,\n",
+        "           COUNT(*) AS fixture_count,\n",
+        "           COUNT_IF(fixture.minutes > 0) AS appearance_count\n",
+        "    FROM workspace.fpl_gold.fact_player_performance AS fixture\n",
+        "    JOIN latest_roster_slot AS latest ON fixture.season = latest.season\n",
+        "    GROUP BY fixture.season, fixture.player_id\n",
+        "),\n",
+        "season_totals AS (\n",
+        "    SELECT fixture.season, fixture.player_id, COUNT(*) AS fixture_rows,\n",
+        "           MIN(fixture.gameweek_id) AS first_gameweek, MAX(fixture.gameweek_id) AS latest_gameweek,\n",
+        "           SUM(fixture.minutes) AS season_minutes, SUM(fixture.points) AS season_points,\n",
+        "           MAX(fixture.extracted_at) AS latest_history_at\n",
+        "    FROM workspace.fpl_gold.fact_player_performance AS fixture\n",
+        "    JOIN latest_roster_slot AS latest ON fixture.season = latest.season\n",
+        "    GROUP BY fixture.season, fixture.player_id\n",
+        ")\n",
+        "SELECT\n",
+        "    CONCAT(roster.player_name, ' (#', roster.player_id, ')') AS player,\n",
+        "    COALESCE(team.team_name, 'Unmapped team') AS team_name,\n",
+        "    COALESCE(totals.fixture_rows, 0) AS fixture_rows, totals.first_gameweek, totals.latest_gameweek,\n",
+        "    totals.season_minutes, totals.season_points, totals.latest_history_at,\n",
+        "    CASE WHEN totals.fixture_rows IS NULL THEN 'No fixture history'\n",
+        "         WHEN totals.season_minutes = 0 THEN 'History without appearances'\n",
+        "         ELSE 'Has recorded appearances' END AS history_status\n",
+        "FROM roster\n",
+        "LEFT JOIN season_totals AS totals USING (season, player_id)\n",
+        "LEFT JOIN workspace.fpl_gold.dim_team AS team\n",
+        "    ON roster.season = team.season AND roster.team_id = team.team_id\n",
+        "ORDER BY roster.player_name, roster.player_id"
+      ]
+    },
+    {
+      "name": "club_coverage",
+      "displayName": "History coverage by club",
+      "queryLines": [
+        "WITH \n",
+        "latest_roster_slot AS (\n",
+        "    SELECT season, slot\n",
+        "    FROM workspace.default.silver_player_snapshots\n",
+        "    ORDER BY season DESC, slot DESC\n",
+        "    LIMIT 1\n",
+        "),\n",
+        "roster AS (\n",
+        "    SELECT snapshot.season, snapshot.player_id, snapshot.player_name, snapshot.team_id,\n",
+        "           snapshot.extracted_at, snapshot.price, snapshot.ownership_pct\n",
+        "    FROM workspace.default.silver_player_snapshots AS snapshot\n",
+        "    JOIN latest_roster_slot AS latest\n",
+        "      ON snapshot.season = latest.season AND snapshot.slot = latest.slot\n",
+        "),\n",
+        "history_by_player AS (\n",
+        "    SELECT fixture.season, fixture.player_id,\n",
+        "           MAX(fixture.extracted_at) AS last_history_at,\n",
+        "           COUNT(*) AS fixture_count,\n",
+        "           COUNT_IF(fixture.minutes > 0) AS appearance_count\n",
+        "    FROM workspace.fpl_gold.fact_player_performance AS fixture\n",
+        "    JOIN latest_roster_slot AS latest ON fixture.season = latest.season\n",
+        "    GROUP BY fixture.season, fixture.player_id\n",
+        ")\n",
+        "SELECT\n",
+        "    COALESCE(team.team_name, 'Unmapped team') AS team_name,\n",
+        "    COUNT(*) AS roster_players,\n",
+        "    COUNT_IF(history.fixture_count > 0) AS history_players,\n",
+        "    COUNT_IF(history.fixture_count IS NULL) AS awaiting_history_players,\n",
+        "    COUNT_IF(history.appearance_count > 0) AS appearance_players,\n",
+        "    CAST(ROUND(100 * TRY_DIVIDE(COUNT_IF(history.fixture_count > 0), COUNT(*)), 1) AS DOUBLE) AS history_coverage_pct\n",
+        "FROM roster\n",
+        "LEFT JOIN history_by_player AS history USING (season, player_id)\n",
+        "LEFT JOIN workspace.fpl_gold.dim_team AS team\n",
+        "    ON roster.season = team.season AND roster.team_id = team.team_id\n",
+        "GROUP BY COALESCE(team.team_name, 'Unmapped team')\n",
+        "ORDER BY history_coverage_pct, team_name"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "watchlist_page",
+      "displayName": "Watchlist",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1",
+      "layout": [
+        {
+          "widget": {
+            "name": "roster_counter",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "coverage",
+                  "fields": [
+                    {
+                      "name": "roster_players",
+                      "expression": "MAX(`roster_players`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Players on roster",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "roster_players",
+                  "displayName": "Players on roster"
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "history_counter",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "coverage",
+                  "fields": [
+                    {
+                      "name": "history_players",
+                      "expression": "MAX(`history_players`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Players with fixture history",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "history_players",
+                  "displayName": "Players with fixture history"
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "awaiting_counter",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "coverage",
+                  "fields": [
+                    {
+                      "name": "awaiting_history_players",
+                      "expression": "MAX(`awaiting_history_players`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Awaiting fixture history",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "awaiting_history_players",
+                  "displayName": "Awaiting fixture history"
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "form_leaders",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "form_leaders",
+                  "fields": [
+                    {
+                      "name": "points",
+                      "expression": "`points`"
+                    },
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    },
+                    {
+                      "name": "minutes",
+                      "expression": "`minutes`"
+                    },
+                    {
+                      "name": "weeks_captured",
+                      "expression": "`weeks_captured`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Form leaders",
+                "showTitle": true,
+                "description": "Points from the last five completed gameweeks.",
+                "showDescription": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "points",
+                  "displayName": "Points",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "y": {
+                  "fieldName": "player",
+                  "displayName": "Player",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "x-reversed"
+                    }
+                  }
+                },
+                "extra": [
+                  {
+                    "fieldName": "minutes",
+                    "displayName": "Minutes"
+                  },
+                  {
+                    "fieldName": "weeks_captured",
+                    "displayName": "Weeks covered"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 7,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "market_moves",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "market_moves",
+                  "fields": [
+                    {
+                      "name": "price_change",
+                      "expression": "`price_change`"
+                    },
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    },
+                    {
+                      "name": "movement",
+                      "expression": "`movement`"
+                    },
+                    {
+                      "name": "observation_date",
+                      "expression": "`observation_date`"
+                    },
+                    {
+                      "name": "previous_observation_date",
+                      "expression": "`previous_observation_date`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Latest price movers",
+                "showTitle": true,
+                "description": "Most recent observed day with price changes.",
+                "showDescription": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "price_change",
+                  "displayName": "Change (£m)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "y": {
+                  "fieldName": "player",
+                  "displayName": "Player",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "x-reversed"
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "movement",
+                  "displayName": "Move",
+                  "scale": {
+                    "type": "categorical",
+                    "mappings": [
+                      {
+                        "value": "Rise",
+                        "color": "#117C68"
+                      },
+                      {
+                        "value": "Fall",
+                        "color": "#B84E45"
+                      }
+                    ]
+                  }
+                },
+                "extra": [
+                  {
+                    "fieldName": "observation_date",
+                    "displayName": "Observed"
+                  },
+                  {
+                    "fieldName": "previous_observation_date",
+                    "displayName": "Prior observation"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 7,
+            "y": 2,
+            "width": 5,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "scout_club",
+            "queries": [
+              {
+                "name": "filter_watchlist",
+                "query": {
+                  "datasetName": "watchlist",
+                  "fields": [
+                    {
+                      "name": "team_name",
+                      "expression": "`team_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Club",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "team_name",
+                    "displayName": "Club",
+                    "queryName": "filter_watchlist"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 7,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "scout_player",
+            "queries": [
+              {
+                "name": "filter_watchlist",
+                "query": {
+                  "datasetName": "watchlist",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Find a player",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "player",
+                    "displayName": "Find a player",
+                    "queryName": "filter_watchlist"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 7,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "scout_coverage",
+            "queries": [
+              {
+                "name": "filter_watchlist",
+                "query": {
+                  "datasetName": "watchlist",
+                  "fields": [
+                    {
+                      "name": "history_status",
+                      "expression": "`history_status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Fixture coverage",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "history_status",
+                    "displayName": "Fixture coverage",
+                    "queryName": "filter_watchlist"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 7,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "watchlist_table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "watchlist",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    },
+                    {
+                      "name": "team_name",
+                      "expression": "`team_name`"
+                    },
+                    {
+                      "name": "price",
+                      "expression": "`price`"
+                    },
+                    {
+                      "name": "ownership_pct",
+                      "expression": "`ownership_pct`"
+                    },
+                    {
+                      "name": "points",
+                      "expression": "`points`"
+                    },
+                    {
+                      "name": "minutes",
+                      "expression": "`minutes`"
+                    },
+                    {
+                      "name": "weeks_captured",
+                      "expression": "`weeks_captured`"
+                    },
+                    {
+                      "name": "expected_goals",
+                      "expression": "`expected_goals`"
+                    },
+                    {
+                      "name": "price_change",
+                      "expression": "`price_change`"
+                    },
+                    {
+                      "name": "ownership_change_pp",
+                      "expression": "`ownership_change_pp`"
+                    },
+                    {
+                      "name": "history_status",
+                      "expression": "`history_status`"
+                    }
+                  ],
+                  "disaggregated": true,
+                  "orders": [
+                    {
+                      "direction": "DESC",
+                      "expression": "`points`"
+                    },
+                    {
+                      "direction": "ASC",
+                      "expression": "`player`"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "frame": {
+                "title": "Scout the roster",
+                "showTitle": true,
+                "description": "Form covers five completed gameweeks. Blank stats indicate unavailable observations.",
+                "showDescription": true
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player"
+                  },
+                  {
+                    "fieldName": "team_name",
+                    "displayName": "Club"
+                  },
+                  {
+                    "fieldName": "price",
+                    "displayName": "£m"
+                  },
+                  {
+                    "fieldName": "ownership_pct",
+                    "displayName": "Owned (%)"
+                  },
+                  {
+                    "fieldName": "points",
+                    "displayName": "Form pts"
+                  },
+                  {
+                    "fieldName": "minutes",
+                    "displayName": "Mins"
+                  },
+                  {
+                    "fieldName": "weeks_captured",
+                    "displayName": "Weeks"
+                  },
+                  {
+                    "fieldName": "expected_goals",
+                    "displayName": "xG"
+                  },
+                  {
+                    "fieldName": "price_change",
+                    "displayName": "Price Δ (£m)"
+                  },
+                  {
+                    "fieldName": "ownership_change_pp",
+                    "displayName": "Owned Δ (pp)"
+                  },
+                  {
+                    "fieldName": "history_status",
+                    "displayName": "History"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 9,
+            "width": 12,
+            "height": 8
+          }
+        }
+      ]
+    },
+    {
+      "name": "player_detail",
+      "displayName": "Player detail",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1",
+      "layout": [
+        {
+          "widget": {
+            "name": "player_filter",
+            "queries": [
+              {
+                "name": "filter_gameweek_points",
+                "query": {
+                  "datasetName": "gameweek_points",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "filter_latest_fixtures",
+                "query": {
+                  "datasetName": "latest_fixtures",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "filter_trends",
+                "query": {
+                  "datasetName": "trends",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "filter_player_profile",
+                "query": {
+                  "datasetName": "player_profile",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-single-select",
+              "frame": {
+                "title": "Player",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player",
+                    "queryName": "filter_gameweek_points"
+                  },
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player",
+                    "queryName": "filter_latest_fixtures"
+                  },
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player",
+                    "queryName": "filter_trends"
+                  },
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player",
+                    "queryName": "filter_player_profile"
+                  }
+                ]
+              },
+              "selection": {
+                "defaultSelection": {
+                  "values": {
+                    "dataType": "STRING",
+                    "values": [
+                      {
+                        "value": "Haaland (#411)"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 8,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "gameweek_filter",
+            "queries": [
+              {
+                "name": "filter_gameweek_gameweek_points",
+                "query": {
+                  "datasetName": "gameweek_points",
+                  "fields": [
+                    {
+                      "name": "gameweek",
+                      "expression": "`gameweek`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "filter_gameweek_latest_fixtures",
+                "query": {
+                  "datasetName": "latest_fixtures",
+                  "fields": [
+                    {
+                      "name": "gameweek",
+                      "expression": "`gameweek`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Fixture gameweeks",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "gameweek",
+                    "displayName": "Gameweek",
+                    "queryName": "filter_gameweek_gameweek_points"
+                  },
+                  {
+                    "fieldName": "gameweek",
+                    "displayName": "Gameweek",
+                    "queryName": "filter_gameweek_latest_fixtures"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "player_record",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "player_profile",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    },
+                    {
+                      "name": "fixture_rows",
+                      "expression": "`fixture_rows`"
+                    },
+                    {
+                      "name": "first_gameweek",
+                      "expression": "`first_gameweek`"
+                    },
+                    {
+                      "name": "latest_gameweek",
+                      "expression": "`latest_gameweek`"
+                    },
+                    {
+                      "name": "season_minutes",
+                      "expression": "`season_minutes`"
+                    },
+                    {
+                      "name": "season_points",
+                      "expression": "`season_points`"
+                    },
+                    {
+                      "name": "latest_history_at",
+                      "expression": "`latest_history_at`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "frame": {
+                "title": "Captured season",
+                "showTitle": true,
+                "description": "The first and latest captured weeks can have gaps between them.",
+                "showDescription": true
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player"
+                  },
+                  {
+                    "fieldName": "fixture_rows",
+                    "displayName": "Fixtures"
+                  },
+                  {
+                    "fieldName": "first_gameweek",
+                    "displayName": "First GW"
+                  },
+                  {
+                    "fieldName": "latest_gameweek",
+                    "displayName": "Latest GW"
+                  },
+                  {
+                    "fieldName": "season_minutes",
+                    "displayName": "Minutes"
+                  },
+                  {
+                    "fieldName": "season_points",
+                    "displayName": "Points"
+                  },
+                  {
+                    "fieldName": "latest_history_at",
+                    "displayName": "Last extracted (UTC)"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 12,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "gameweek_points",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gameweek_points",
+                  "fields": [
+                    {
+                      "name": "gameweek",
+                      "expression": "`gameweek`"
+                    },
+                    {
+                      "name": "points",
+                      "expression": "`points`"
+                    },
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Points by gameweek",
+                "showTitle": true,
+                "description": "Each bar combines captured fixtures from that week.",
+                "showDescription": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "gameweek",
+                  "displayName": "Gameweek",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "custom-order",
+                      "orderedValues": [
+                        "GW 1",
+                        "GW 2",
+                        "GW 3",
+                        "GW 4",
+                        "GW 5",
+                        "GW 6",
+                        "GW 7",
+                        "GW 8",
+                        "GW 9",
+                        "GW 10",
+                        "GW 11",
+                        "GW 12",
+                        "GW 13",
+                        "GW 14",
+                        "GW 15",
+                        "GW 16",
+                        "GW 17",
+                        "GW 18",
+                        "GW 19",
+                        "GW 20",
+                        "GW 21",
+                        "GW 22",
+                        "GW 23",
+                        "GW 24",
+                        "GW 25",
+                        "GW 26",
+                        "GW 27",
+                        "GW 28",
+                        "GW 29",
+                        "GW 30",
+                        "GW 31",
+                        "GW 32",
+                        "GW 33",
+                        "GW 34",
+                        "GW 35",
+                        "GW 36",
+                        "GW 37",
+                        "GW 38"
+                      ]
+                    }
+                  }
+                },
+                "y": {
+                  "fieldName": "points",
+                  "displayName": "Points",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "player",
+                  "displayName": "Player",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 12,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "price_trend",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "trends",
+                  "fields": [
+                    {
+                      "name": "observation_date",
+                      "expression": "`observation_date`"
+                    },
+                    {
+                      "name": "price",
+                      "expression": "`price`"
+                    },
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "frame": {
+                "title": "Price history",
+                "showTitle": true,
+                "description": "Latest 30 calendar days of market observations.",
+                "showDescription": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "observation_date",
+                  "displayName": "UTC date",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "price",
+                  "displayName": "Price (£m)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "player",
+                  "displayName": "Player",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 10,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "ownership_trend",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "trends",
+                  "fields": [
+                    {
+                      "name": "observation_date",
+                      "expression": "`observation_date`"
+                    },
+                    {
+                      "name": "ownership_pct",
+                      "expression": "`ownership_pct`"
+                    },
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "frame": {
+                "title": "Ownership history",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "observation_date",
+                  "displayName": "UTC date",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "ownership_pct",
+                  "displayName": "Owned (%)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "player",
+                  "displayName": "Player",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 10,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "recent_fixtures",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "latest_fixtures",
+                  "fields": [
+                    {
+                      "name": "gameweek",
+                      "expression": "`gameweek`"
+                    },
+                    {
+                      "name": "opponent",
+                      "expression": "`opponent`"
+                    },
+                    {
+                      "name": "gameweek_status",
+                      "expression": "`gameweek_status`"
+                    },
+                    {
+                      "name": "minutes",
+                      "expression": "`minutes`"
+                    },
+                    {
+                      "name": "goals",
+                      "expression": "`goals`"
+                    },
+                    {
+                      "name": "expected_goals",
+                      "expression": "`expected_goals`"
+                    },
+                    {
+                      "name": "points",
+                      "expression": "`points`"
+                    },
+                    {
+                      "name": "kickoff_at",
+                      "expression": "`kickoff_at`"
+                    },
+                    {
+                      "name": "gameweek_id",
+                      "expression": "`gameweek_id`"
+                    }
+                  ],
+                  "disaggregated": true,
+                  "orders": [
+                    {
+                      "direction": "DESC",
+                      "expression": "`kickoff_at`"
+                    },
+                    {
+                      "direction": "DESC",
+                      "expression": "`gameweek_id`"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "frame": {
+                "title": "Fixture log",
+                "showTitle": true,
+                "description": "One row per captured fixture, most recent first.",
+                "showDescription": true
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "gameweek",
+                    "displayName": "Gameweek"
+                  },
+                  {
+                    "fieldName": "opponent",
+                    "displayName": "Opponent"
+                  },
+                  {
+                    "fieldName": "gameweek_status",
+                    "displayName": "Gameweek status"
+                  },
+                  {
+                    "fieldName": "minutes",
+                    "displayName": "Minutes"
+                  },
+                  {
+                    "fieldName": "goals",
+                    "displayName": "Goals"
+                  },
+                  {
+                    "fieldName": "expected_goals",
+                    "displayName": "xG"
+                  },
+                  {
+                    "fieldName": "points",
+                    "displayName": "Points"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 15,
+            "width": 12,
+            "height": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "player_comparison",
+      "displayName": "Compare players",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1",
+      "layout": [
+        {
+          "widget": {
+            "name": "comparison_players",
+            "queries": [
+              {
+                "name": "filter_finishing_comparison",
+                "query": {
+                  "datasetName": "finishing_comparison",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "filter_weekly_points_grid",
+                "query": {
+                  "datasetName": "weekly_points_grid",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "filter_opportunities",
+                "query": {
+                  "datasetName": "opportunities",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Player shortlist",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player",
+                    "queryName": "filter_finishing_comparison"
+                  },
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player",
+                    "queryName": "filter_weekly_points_grid"
+                  },
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player",
+                    "queryName": "filter_opportunities"
+                  }
+                ]
+              },
+              "selection": {
+                "defaultSelection": {
+                  "values": {
+                    "dataType": "STRING",
+                    "values": [
+                      {
+                        "value": "Haaland (#411)"
+                      },
+                      {
+                        "value": "B.Fernandes (#426)"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "opportunities_scatter",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "opportunities",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    },
+                    {
+                      "name": "ownership_pct",
+                      "expression": "`ownership_pct`"
+                    },
+                    {
+                      "name": "points_per_90",
+                      "expression": "`points_per_90`"
+                    },
+                    {
+                      "name": "minutes",
+                      "expression": "`minutes`"
+                    },
+                    {
+                      "name": "price",
+                      "expression": "`price`"
+                    },
+                    {
+                      "name": "weeks_captured",
+                      "expression": "`weeks_captured`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "scatter",
+              "frame": {
+                "title": "Ownership vs points per 90",
+                "showTitle": true,
+                "description": "Last five completed gameweeks. At least 180 captured minutes.",
+                "showDescription": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "ownership_pct",
+                  "displayName": "Ownership (%)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "y": {
+                  "fieldName": "points_per_90",
+                  "displayName": "Points per 90",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "size": {
+                  "fieldName": "minutes",
+                  "displayName": "Captured minutes",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "extra": [
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player"
+                  },
+                  {
+                    "fieldName": "price",
+                    "displayName": "Price (£m)"
+                  },
+                  {
+                    "fieldName": "weeks_captured",
+                    "displayName": "Captured weeks"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "finishing_scatter",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "finishing_comparison",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    },
+                    {
+                      "name": "goals",
+                      "expression": "`goals`"
+                    },
+                    {
+                      "name": "expected_goals",
+                      "expression": "`expected_goals`"
+                    },
+                    {
+                      "name": "goals_above_xg",
+                      "expression": "`goals_above_xg`"
+                    },
+                    {
+                      "name": "minutes",
+                      "expression": "`minutes`"
+                    },
+                    {
+                      "name": "appearances",
+                      "expression": "`appearances`"
+                    },
+                    {
+                      "name": "weeks_captured",
+                      "expression": "`weeks_captured`"
+                    },
+                    {
+                      "name": "finishing_gap",
+                      "expression": "`finishing_gap`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "scatter",
+              "frame": {
+                "title": "Finishing vs xG",
+                "showTitle": true,
+                "description": "Last five completed gameweeks. At least 90 minutes with complete xG.",
+                "showDescription": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "expected_goals",
+                  "displayName": "Expected goals",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "y": {
+                  "fieldName": "goals_above_xg",
+                  "displayName": "Goals minus xG",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "size": {
+                  "fieldName": "minutes",
+                  "displayName": "Minutes",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "finishing_gap",
+                  "displayName": "Finishing",
+                  "scale": {
+                    "type": "categorical",
+                    "mappings": [
+                      {
+                        "value": "Above xG",
+                        "color": "#117C68"
+                      },
+                      {
+                        "value": "Below xG",
+                        "color": "#B84E45"
+                      },
+                      {
+                        "value": "At xG",
+                        "color": "#65766C"
+                      }
+                    ]
+                  }
+                },
+                "extra": [
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player"
+                  },
+                  {
+                    "fieldName": "goals",
+                    "displayName": "Goals"
+                  },
+                  {
+                    "fieldName": "appearances",
+                    "displayName": "Appearances"
+                  },
+                  {
+                    "fieldName": "weeks_captured",
+                    "displayName": "Weeks captured"
+                  }
+                ]
+              },
+              "annotations": [
+                {
+                  "type": "horizontal-line",
+                  "encodings": {
+                    "y": {
+                      "dataValue": "0",
+                      "dataType": "INTEGER"
+                    },
+                    "label": {
+                      "value": "Goals = xG"
+                    },
+                    "color": {
+                      "value": "#687E77"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "points_grid",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "weekly_points_grid",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    },
+                    {
+                      "name": "gameweek",
+                      "expression": "`gameweek`"
+                    },
+                    {
+                      "name": "points_in_week",
+                      "expression": "SUM(`points`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "pivot",
+              "frame": {
+                "title": "Points by gameweek",
+                "showTitle": true,
+                "description": "Blank means no fixture history. A recorded zero stays visible.",
+                "showDescription": true
+              },
+              "encodings": {
+                "rows": [
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player"
+                  }
+                ],
+                "columns": [
+                  {
+                    "fieldName": "gameweek",
+                    "displayName": "Gameweek",
+                    "scale": {
+                      "type": "categorical",
+                      "sort": {
+                        "by": "alphabetical"
+                      }
+                    }
+                  }
+                ],
+                "cell": {
+                  "type": "multi-cell",
+                  "fields": [
+                    {
+                      "fieldName": "points_in_week",
+                      "displayName": "Points",
+                      "cellType": "color-scale"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 8,
+            "width": 7,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "finishing_gaps",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "finishing_comparison",
+                  "fields": [
+                    {
+                      "name": "player",
+                      "expression": "`player`"
+                    },
+                    {
+                      "name": "expected_goals",
+                      "expression": "`expected_goals`"
+                    },
+                    {
+                      "name": "goals_above_xg",
+                      "expression": "`goals_above_xg`"
+                    }
+                  ],
+                  "disaggregated": true,
+                  "orders": [
+                    {
+                      "direction": "DESC",
+                      "expression": "`goals_above_xg`"
+                    },
+                    {
+                      "direction": "ASC",
+                      "expression": "`player`"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "frame": {
+                "title": "Finishing totals",
+                "showTitle": true
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "player",
+                    "displayName": "Player"
+                  },
+                  {
+                    "fieldName": "expected_goals",
+                    "displayName": "xG"
+                  },
+                  {
+                    "fieldName": "goals_above_xg",
+                    "displayName": "Goals − xG"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 7,
+            "y": 8,
+            "width": 5,
+            "height": 8
+          }
+        }
+      ]
+    },
+    {
+      "name": "data_health",
+      "displayName": "Coverage",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1",
+      "layout": [
+        {
+          "widget": {
+            "name": "health_history",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "coverage",
+                  "fields": [
+                    {
+                      "name": "history_players",
+                      "expression": "MAX(`history_players`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Players with fixture history",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "history_players",
+                  "displayName": "Players with fixture history"
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "health_with_minutes",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "coverage",
+                  "fields": [
+                    {
+                      "name": "appearance_players",
+                      "expression": "MAX(`appearance_players`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Players with appearances",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "appearance_players",
+                  "displayName": "Players with appearances"
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "health_backlog",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "coverage",
+                  "fields": [
+                    {
+                      "name": "awaiting_history_players",
+                      "expression": "MAX(`awaiting_history_players`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Awaiting fixture history",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "awaiting_history_players",
+                  "displayName": "Awaiting fixture history"
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "freshness_status",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "coverage",
+                  "fields": [
+                    {
+                      "name": "season",
+                      "expression": "`season`"
+                    },
+                    {
+                      "name": "latest_roster_at",
+                      "expression": "`latest_roster_at`"
+                    },
+                    {
+                      "name": "last_published_slot",
+                      "expression": "`last_published_slot`"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    },
+                    {
+                      "name": "histories_verified",
+                      "expression": "`histories_verified`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "frame": {
+                "title": "Latest warehouse and collector status",
+                "showTitle": true
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "season",
+                    "displayName": "Season"
+                  },
+                  {
+                    "fieldName": "latest_roster_at",
+                    "displayName": "Roster observed (UTC)"
+                  },
+                  {
+                    "fieldName": "last_published_slot",
+                    "displayName": "Published slot (UTC)"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Latest run"
+                  },
+                  {
+                    "fieldName": "histories_verified",
+                    "displayName": "Verified / planned"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 12,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "coverage_curve_chart",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "coverage_curve",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    },
+                    {
+                      "name": "backlog",
+                      "expression": "`backlog`"
+                    },
+                    {
+                      "name": "player_count",
+                      "expression": "`player_count`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Coverage at each hourly slot",
+                "showTitle": true,
+                "description": "Fresh, due and never captured are measured before each batch starts.",
+                "showDescription": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "slot",
+                  "displayName": "Batch slot (UTC)",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "player_count",
+                  "displayName": "Players",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "backlog",
+                  "displayName": "At batch start",
+                  "scale": {
+                    "type": "categorical",
+                    "mappings": [
+                      {
+                        "value": "Fresh",
+                        "color": "#117C68"
+                      },
+                      {
+                        "value": "Due for refresh",
+                        "color": "#946019"
+                      },
+                      {
+                        "value": "Never captured",
+                        "color": "#65766C"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 7,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "coverage_by_club",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "club_coverage",
+                  "fields": [
+                    {
+                      "name": "team_name",
+                      "expression": "`team_name`"
+                    },
+                    {
+                      "name": "awaiting_history_players",
+                      "expression": "`awaiting_history_players`"
+                    },
+                    {
+                      "name": "history_players",
+                      "expression": "`history_players`"
+                    },
+                    {
+                      "name": "roster_players",
+                      "expression": "`roster_players`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Awaiting fixture history by club",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "awaiting_history_players",
+                  "displayName": "Players awaiting fixture history",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "y": {
+                  "fieldName": "team_name",
+                  "displayName": "Club",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "x-reversed"
+                    }
+                  }
+                },
+                "extra": [
+                  {
+                    "fieldName": "history_players",
+                    "displayName": "With history"
+                  },
+                  {
+                    "fieldName": "roster_players",
+                    "displayName": "Roster"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 7,
+            "y": 5,
+            "width": 5,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "capture_runs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "coverage_runs",
+                  "fields": [
+                    {
+                      "name": "slot_utc",
+                      "expression": "`slot_utc`"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    },
+                    {
+                      "name": "selected_count",
+                      "expression": "`selected_count`"
+                    },
+                    {
+                      "name": "verified_count",
+                      "expression": "`verified_count`"
+                    },
+                    {
+                      "name": "players_with_appearances",
+                      "expression": "`players_with_appearances`"
+                    },
+                    {
+                      "name": "due_count",
+                      "expression": "`due_count`"
+                    },
+                    {
+                      "name": "never_captured_count",
+                      "expression": "`never_captured_count`"
+                    }
+                  ],
+                  "disaggregated": true,
+                  "orders": [
+                    {
+                      "direction": "DESC",
+                      "expression": "`run_sort_at`"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "frame": {
+                "title": "Recent collection runs",
+                "showTitle": true,
+                "description": "Batch counts describe this run. Backlog counts were measured before capture.",
+                "showDescription": true
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "slot_utc",
+                    "displayName": "Slot (UTC)"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Outcome"
+                  },
+                  {
+                    "fieldName": "selected_count",
+                    "displayName": "Planned"
+                  },
+                  {
+                    "fieldName": "verified_count",
+                    "displayName": "Verified"
+                  },
+                  {
+                    "fieldName": "players_with_appearances",
+                    "displayName": "With minutes"
+                  },
+                  {
+                    "fieldName": "due_count",
+                    "displayName": "Due at start"
+                  },
+                  {
+                    "fieldName": "never_captured_count",
+                    "displayName": "Never fetched at start"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 12,
+            "height": 7
+          }
+        }
+      ]
+    }
+  ],
+  "uiSettings": {
+    "theme": {
+      "canvasBackgroundColor": {
+        "light": "#F1F5F0",
+        "dark": "#14211D"
+      },
+      "widgetBackgroundColor": {
+        "light": "#FFFFFF",
+        "dark": "#1B2B25"
+      },
+      "fontColor": {
+        "light": "#182B23",
+        "dark": "#E7F3EA"
+      },
+      "selectionColor": {
+        "light": "#117C68",
+        "dark": "#80D4BA"
+      },
+      "visualizationColors": [
+        "#117C68",
+        "#356989",
+        "#946019",
+        "#B84E45",
+        "#65766C"
+      ],
+      "widgetHeaderAlignment": "LEFT",
+      "fontFamily": "Geist",
+      "widgetCornerRadius": 6
+    }
+  }
+}

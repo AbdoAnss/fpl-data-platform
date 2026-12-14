@@ -1,4 +1,4 @@
-"""Capture and publish a daily batch of fixture-level player performances."""
+"""Capture and publish an hourly batch of fixture-level player performances."""
 
 import os
 import subprocess
@@ -10,10 +10,10 @@ from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
 
 from databricks_handoff import publish_player_histories
 from infrastructure.bronze import bronze_client
-from infrastructure.ingest_player_histories import capture_selected_histories, plan_player_histories
-from player_history_coverage import save_coverage
+from infrastructure.ingest_player_histories import capture_selected_histories, plan_due_player_histories
+from player_history_coverage import mirror_coverage, save_coverage
 
-PLAYER_LIMIT = 50
+PLAYER_LIMIT = 80
 
 
 def collection_slot(dag_run) -> str:
@@ -36,18 +36,22 @@ def capture_roster() -> dict[str, str]:
 
 @task(execution_timeout=timedelta(minutes=3))
 def plan_histories(roster: dict[str, str]) -> dict:
-    return plan_player_histories(roster["season"], datetime.fromisoformat(roster["slot"]), PLAYER_LIMIT)
+    return plan_due_player_histories(roster["season"], datetime.fromisoformat(roster["slot"]), PLAYER_LIMIT)
 
 
 @task(execution_timeout=timedelta(minutes=15))
 def capture_histories(plan: dict) -> dict:
     dag_run = get_current_context()["dag_run"]
-    capture_selected_histories(plan, executable="fpl-ingest", run_id=dag_run.run_id)
-    return plan
+    completed = capture_selected_histories(
+        plan, executable="fpl-ingest", run_id=dag_run.run_id, continue_on_missing=True,
+    )
+    return {**plan, "player_ids": completed, "partial": len(completed) < len(plan["player_ids"])}
 
 
 @task(execution_timeout=timedelta(minutes=15))
 def publish_performances(capture: dict) -> int:
+    if not capture["player_ids"]:
+        raise AirflowSkipException("No captured player histories to publish for this slot.")
     try:
         connection = Connection.get("fpl_databricks")
     except AirflowNotFoundException as exc:
@@ -79,6 +83,13 @@ def record_coverage() -> str:
         bronze_client(), os.environ["FPL_S3_BUCKET"], dag_run.run_id, dag_run.run_after,
         plan, PLAYER_LIMIT, states, task_instance.xcom_pull(task_ids="publish_performances"),
     )
+    try:
+        connection = Connection.get("fpl_databricks")
+    except AirflowNotFoundException:
+        # The local report remains available when cloud publication is disabled.
+        connection = None
+    if connection is not None:
+        mirror_coverage(report, connection)
     if report["status"] == "failed":
         # An all-done leaf must not turn an upstream failure into DAG success.
         raise AirflowFailException(f"Incomplete player history run. See {report['report_key']}.")
@@ -86,9 +97,9 @@ def record_coverage() -> str:
 
 
 with DAG(
-    dag_id="fpl_daily_player_performances",
+    dag_id="fpl_hourly_player_performances",
     description="Capture player histories and publish fixture-grain Silver to Databricks",
-    schedule=CronTriggerTimetable("15 6 * * *", timezone="UTC"),
+    schedule=CronTriggerTimetable("15 * * * *", timezone="UTC"),
     start_date=datetime(2026, 8, 1, tzinfo=UTC),
     catchup=False,
     max_active_runs=1,

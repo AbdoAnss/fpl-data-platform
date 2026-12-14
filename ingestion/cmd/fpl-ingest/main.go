@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -54,6 +55,11 @@ func runCLI(args []string) int {
 	)
 	if err := captureSnapshot(ctx, capture, bucket, key, logger); err != nil {
 		logger.Error("ingestion_failed", "error", err.Error())
+		var httpError *extractor.HTTPStatusError
+		if capture.Endpoint == "player-history" && errors.As(err, &httpError) &&
+			(httpError.Status == http.StatusNotFound || httpError.Status == http.StatusGone) {
+			return 3
+		}
 		return 1
 	}
 	return 0

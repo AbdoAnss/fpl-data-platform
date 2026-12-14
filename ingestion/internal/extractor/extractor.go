@@ -28,6 +28,15 @@ type failedAttempt struct {
 	retryAfter time.Duration
 }
 
+type HTTPStatusError struct {
+	Path   string
+	Status int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("get %s: HTTP %d", e.Path, e.Status)
+}
+
 // Fetch preserves the response bytes. The SDK provides the HTTP response,
 // and this loop decides which failures should get another attempt.
 func Fetch(ctx context.Context, client *fpl.Client, path string, logger *slog.Logger) ([]byte, error) {
@@ -76,7 +85,7 @@ func fetchOnce(ctx context.Context, client *fpl.Client, path string) ([]byte, *f
 	status := response.StatusCode
 	if status != http.StatusOK {
 		return nil, &failedAttempt{
-			reason: fmt.Errorf("get %s: HTTP %d", path, status),
+			reason: &HTTPStatusError{Path: path, Status: status},
 			retryable: status == http.StatusTooManyRequests ||
 				status == http.StatusRequestTimeout || status >= 500,
 			retryAfter: retryDelay(response.Header.Get("Retry-After"), time.Now()),

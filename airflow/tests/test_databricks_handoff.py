@@ -4,9 +4,20 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import requests
 from airflow.sdk.exceptions import AirflowFailException
 
-from databricks_handoff import publish_bootstrap, publish_fixtures, publish_player_histories, upload_once
+from databricks_handoff import (
+    AIRFLOW_USER_AGENT,
+    POLL_INTERVAL_SECONDS,
+    check_databricks_response,
+    databricks_session,
+    publish_bootstrap,
+    publish_fixtures,
+    publish_player_histories,
+    upload_once,
+    wait_for_run,
+)
 
 
 class TestDatabricksHandoff(unittest.TestCase):
@@ -44,6 +55,7 @@ class TestDatabricksHandoff(unittest.TestCase):
         )
         first, retry = [call.kwargs["json"] for call in http.post.call_args_list]
         self.assertEqual(first, retry)
+        http.headers.__setitem__.assert_any_call("User-Agent", AIRFLOW_USER_AGENT)
         key = "bronze/bootstrap-static/season=2026-27/date=2026-12-13/19-08-00.json"
         self.assertEqual(first["idempotency_token"], hashlib.sha256(f"17:manual_run:{key}".encode()).hexdigest())
         self.assertEqual(first["job_parameters"], {
@@ -59,6 +71,66 @@ class TestDatabricksHandoff(unittest.TestCase):
         upload_once(client, "https://workspace.example", "/Volumes/catalog/schema/bronze/hourly", b"original")
         with self.assertRaisesRegex(AirflowFailException, "different bytes"):
             upload_once(client, "https://workspace.example", "/Volumes/catalog/schema/bronze/hourly", b"changed")
+
+    def test_authentication_errors_fail_without_a_retry(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                response = Mock(status_code=status)
+                with self.assertRaisesRegex(AirflowFailException, f"HTTP {status}"):
+                    check_databricks_response(response)
+                response.raise_for_status.assert_not_called()
+
+    def test_rate_limits_remain_retryable(self):
+        response = Mock(status_code=429)
+        response.raise_for_status.side_effect = requests.HTTPError("Too Many Requests")
+        with self.assertRaises(requests.HTTPError):
+            check_databricks_response(response)
+
+    @patch("databricks_handoff.requests.Session")
+    def test_oauth_connection_exchanges_client_secret_for_scoped_access_token(self, session):
+        http = session.return_value.__enter__.return_value
+        http.post.return_value = Mock(status_code=200, **{"json.return_value": {"access_token": "access-token"}})
+        connection = SimpleNamespace(
+            host="https://workspace.example/", login="client-id", password="client-secret",
+            extra_dejson={"auth_type": "oauth-m2m"},
+        )
+
+        with databricks_session(connection) as (host, client):
+            self.assertEqual(host, "https://workspace.example")
+            self.assertIs(client, http)
+
+        http.post.assert_called_once_with(
+            "https://workspace.example/oidc/v1/token",
+            auth=("client-id", "client-secret"),
+            data={"grant_type": "client_credentials", "scope": "files jobs"},
+            timeout=30,
+            allow_redirects=False,
+        )
+        http.headers.__setitem__.assert_any_call("Authorization", "Bearer access-token")
+
+    @patch("databricks_handoff.requests.Session")
+    def test_oauth_rejection_stops_before_opening_the_api_session(self, session):
+        http = session.return_value.__enter__.return_value
+        http.post.return_value = Mock(status_code=400)
+        connection = SimpleNamespace(
+            host="https://workspace.example", login="client-id", password="client-secret",
+            extra_dejson={"auth_type": "oauth-m2m"},
+        )
+
+        with self.assertRaisesRegex(AirflowFailException, "OAuth exchange"):
+            with databricks_session(connection):
+                self.fail("OAuth failure opened a Databricks API session")
+
+    @patch("databricks_handoff.time.sleep")
+    def test_run_status_polls_wait_between_requests(self, sleep):
+        client = Mock()
+        client.get.side_effect = [
+            Mock(status_code=200, **{"json.return_value": {"state": {"life_cycle_state": "RUNNING"}}}),
+            Mock(status_code=200, **{"json.return_value": {"state": {"result_state": "SUCCESS"}}}),
+        ]
+        wait_for_run(client, "https://workspace.example", 42)
+        self.assertEqual(client.get.call_count, 2)
+        sleep.assert_called_once_with(POLL_INTERVAL_SECONDS)
 
     @patch.dict("os.environ", {"FPL_S3_BUCKET": "fpl-data"})
     @patch("databricks_handoff.submit_batch", return_value=73)
@@ -117,7 +189,7 @@ class TestDatabricksHandoff(unittest.TestCase):
         ])
         _, job, batch, path, payload, _ = submit.call_args.args
         self.assertEqual(job, 42)
-        self.assertEqual(batch, "daily/2026-27/2026-12-14/06-15-00")
+        self.assertEqual(batch, "hourly/2026-27/2026-12-14/06-15-00")
         self.assertEqual(path, f"performances/{batch}/player-history.jsonl")
         self.assertEqual([json.loads(line)["entity_id"] for line in payload.splitlines()], [2, 7])
 

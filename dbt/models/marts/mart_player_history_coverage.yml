@@ -1,0 +1,15 @@
+version: 2
+
+models:
+  - name: mart_player_history_coverage
+    description: One coverage report per performance Airflow run. Roster and backlog counts describe the start of the slot.
+    columns:
+      - name: run_id
+        data_tests: [unique, not_null]
+      - name: status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [published, bronze_only, no_work, failed]
+      - name: recorded_at
+        data_tests: [not_null]
