@@ -1,0 +1,13 @@
+fpl_analytics:
+  target: dev
+  outputs:
+    dev:
+      type: databricks
+      host: YOUR_DATABRICKS_WORKSPACE_HOST
+      http_path: /sql/1.0/warehouses/YOUR_WAREHOUSE_ID
+      catalog: workspace
+      schema: fpl_gold
+      threads: 1
+      session_properties:
+        timezone: UTC
+      token: "{{ env_var('DBT_ENV_SECRET_DATABRICKS_TOKEN') }}"

@@ -1,0 +1,17 @@
+version: 2
+
+models:
+  - name: mart_player_goals_vs_xg
+    description: >-
+      One row per season and player with at least one captured appearance.
+      Expected goals and goals above xG require an xG value for every captured
+      appearance.
+    columns:
+      - name: season
+        data_tests: [not_null]
+      - name: player_id
+        data_tests: [not_null]
+      - name: appearances
+        data_tests: [not_null]
+      - name: goals
+        data_tests: [not_null]

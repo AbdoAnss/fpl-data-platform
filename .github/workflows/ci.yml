@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ingestion/go.mod
+          cache-dependency-path: ingestion/go.sum
+      - uses: astral-sh/setup-uv@v7
+      - run: make test
+      - run: docker compose --profile orchestration config --quiet
+      - run: make test-airflow
+  silver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: astral-sh/setup-uv@v7
+      - run: make test-silver

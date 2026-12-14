@@ -1,0 +1,11 @@
+version: 2
+
+sources:
+  - name: fpl_silver
+    database: workspace
+    schema: default
+    tables:
+      - name: silver_player_snapshots
+        description: One player observation per season, player ID, and collection slot.
+      - name: silver_player_performances
+        description: The latest captured stats for each season, player ID, and fixture ID.

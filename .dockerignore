@@ -1,0 +1,14 @@
+**
+!ingestion/
+!ingestion/go.mod
+!ingestion/go.sum
+!ingestion/cmd/
+!ingestion/cmd/**
+!ingestion/internal/
+!ingestion/internal/**
+!airflow/
+!airflow/Dockerfile
+!infrastructure/
+!infrastructure/bronze.py
+!spark/
+!spark/bronze_snapshots.py

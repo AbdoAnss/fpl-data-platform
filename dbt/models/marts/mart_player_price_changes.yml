@@ -1,0 +1,18 @@
+version: 2
+
+models:
+  - name: mart_player_price_changes
+    description: >
+      One row per season, player, and UTC observation date. Uses the last observed
+      price each day and compares it with the previous observed day.
+    columns:
+      - name: season
+        data_tests: [not_null]
+      - name: player_id
+        data_tests: [not_null]
+      - name: observation_date
+        data_tests: [not_null]
+      - name: extracted_at
+        data_tests: [not_null]
+      - name: price
+        data_tests: [not_null]

@@ -1,0 +1,13 @@
+/bin/
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+/.local/
+/docs/
+*.md
+
+/.databricks/
+/dbt/logs/
+/dbt/target/
+/dbt/dbt_packages/

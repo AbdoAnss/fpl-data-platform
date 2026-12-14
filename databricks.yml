@@ -1,0 +1,90 @@
+bundle:
+  name: fpl-data-platform
+
+variables:
+  catalog:
+    description: Unity Catalog catalog where you can create a volume and a table
+  schema:
+    description: Existing schema within the catalog
+    default: default
+
+sync:
+  paths:
+    - ./databricks/jobs
+    - ./spark
+  exclude:
+    - spark/tests/**
+    - spark/jobs/**
+    - spark/queries/**
+    - spark/session.py
+    - spark/ivysettings.xml
+
+resources:
+  volumes:
+    bronze_lab:
+      name: fpl_bronze_lab
+      catalog_name: ${var.catalog}
+      schema_name: ${var.schema}
+      volume_type: MANAGED
+
+  jobs:
+    player_performance_parity:
+      name: fpl-player-performance-parity
+      max_concurrent_runs: 1
+      timeout_seconds: 600
+      parameters:
+        - name: batch
+          default: 2026-27/2026-12-14
+        - name: verify_reference
+          default: "true"
+      tasks:
+        - task_key: compare_and_publish
+          environment_key: spark
+          spark_python_task:
+            python_file: ./databricks/jobs/player_performances.py
+            parameters:
+              - --input-dir
+              - /Volumes/${var.catalog}/${var.schema}/${resources.volumes.bronze_lab.name}/performances/{{job.parameters.batch}}
+              - --table
+              - ${var.catalog}.${var.schema}.silver_player_performances
+              - --code-root
+              - ${workspace.file_path}
+              - --verify-reference
+              - "{{job.parameters.verify_reference}}"
+      environments:
+        - environment_key: spark
+          spec:
+            environment_version: "4"
+
+    player_snapshot_parity:
+      name: fpl-player-snapshot-parity
+      max_concurrent_runs: 1
+      timeout_seconds: 600
+      parameters:
+        - name: batch
+          default: 2026-27/2026-12-13
+        - name: verify_reference
+          default: "true"
+      tasks:
+        - task_key: compare_and_publish
+          environment_key: spark
+          spark_python_task:
+            python_file: ./databricks/jobs/player_snapshots.py
+            parameters:
+              - --input-dir
+              - /Volumes/${var.catalog}/${var.schema}/${resources.volumes.bronze_lab.name}/{{job.parameters.batch}}
+              - --table
+              - ${var.catalog}.${var.schema}.silver_player_snapshots
+              - --code-root
+              - ${workspace.file_path}
+              - --verify-reference
+              - "{{job.parameters.verify_reference}}"
+      environments:
+        - environment_key: spark
+          spec:
+            environment_version: "4"
+
+targets:
+  dev:
+    default: true
+    mode: development

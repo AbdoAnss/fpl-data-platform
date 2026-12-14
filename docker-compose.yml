@@ -1,0 +1,55 @@
+services:
+  object-store:
+    image: chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
+    command: ["mini", "-dir=/data"]
+    environment:
+      AWS_ACCESS_KEY_ID: fpl-local
+      AWS_SECRET_ACCESS_KEY: fpl-local-secret
+      S3_BUCKET: fpl-data
+    ports:
+      - "127.0.0.1:8333:8333"
+    volumes:
+      - bronze-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  airflow:
+    profiles: ["orchestration"]
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    command: ["standalone"]
+    depends_on:
+      object-store:
+        condition: service_healthy
+    environment:
+      AIRFLOW_HOME: /opt/airflow/state
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      AIRFLOW__CORE__PARALLELISM: "2"
+      FPL_SEASON: ${FPL_SEASON:-2026-27}
+      FPL_S3_ENDPOINT: http://object-store:8333
+      FPL_S3_BUCKET: fpl-data
+      AWS_ACCESS_KEY_ID: fpl-local
+      AWS_SECRET_ACCESS_KEY: fpl-local-secret
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - airflow-state:/opt/airflow/state
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - ./airflow/tests:/opt/airflow/tests:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/api/v2/version"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 20s
+
+volumes:
+  airflow-state:
+  bronze-data:
